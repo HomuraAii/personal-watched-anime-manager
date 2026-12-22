@@ -1,0 +1,1 @@
+"""Personal watched anime manager."""
