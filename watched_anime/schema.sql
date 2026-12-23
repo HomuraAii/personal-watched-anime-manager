@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS subject (
                         DEFAULT (datetime('now', 'localtime')),      -- 更新时间，默认当前时间
     sys_create_by       TEXT NOT NULL DEFAULT '',                    -- 创建人
     sys_update_by       TEXT NOT NULL DEFAULT '',                    -- 更新人
-    bgm_subject_id      INTEGER NOT NULL DEFAULT -1,                 -- BGM 来源作品 ID，未关联为 -1
+    bgm_subject_id      INTEGER DEFAULT NULL,                       -- BGM 来源作品 ID，未关联为 NULL
     name                TEXT NOT NULL DEFAULT '',                    -- 作品原名
     name_cn             TEXT NOT NULL DEFAULT '',                    -- 作品中文名
     summary             TEXT NOT NULL DEFAULT '',                    -- 作品概述

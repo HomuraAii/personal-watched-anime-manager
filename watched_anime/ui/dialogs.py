@@ -737,7 +737,9 @@ class WorkEditorDialog(QDialog):
         self.total_episodes_spin.setValue(subject.total_episodes)
         self.total_volumes_spin.setValue(subject.total_volumes)
         self.bgm_subject_id_edit.setText(
-            str(subject.bgm_subject_id) if subject.bgm_subject_id > 0 else ""
+            str(subject.bgm_subject_id)
+            if subject.bgm_subject_id is not None
+            else ""
         )
         self.score_edit.setText(
             f"{subject.score:.2f}" if subject.score >= 0 else ""
@@ -791,10 +793,10 @@ class WorkEditorDialog(QDialog):
         return round(value, 2)
 
     @staticmethod
-    def _optional_bgm_subject_id(edit: QLineEdit) -> int:
+    def _optional_bgm_subject_id(edit: QLineEdit) -> int | None:
         text = edit.text().strip()
         if not text:
-            return -1
+            return None
         try:
             value = int(text)
         except ValueError as error:

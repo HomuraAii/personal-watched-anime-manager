@@ -17,6 +17,11 @@ def _integer(value: object) -> int:
         return -1
 
 
+def _optional_positive_integer(value: object) -> int | None:
+    number = _integer(value)
+    return number if number > 0 else None
+
+
 def display_work_title(name: str, name_cn: str) -> str:
     parts = [part.strip() for part in (name_cn, name) if part.strip()]
     return "/".join(parts) if parts else "未命名作品"
@@ -25,7 +30,7 @@ def display_work_title(name: str, name_cn: str) -> str:
 @dataclass(slots=True)
 class Subject:
     id: int
-    bgm_subject_id: int
+    bgm_subject_id: int | None
     name: str
     name_cn: str
     summary: str
@@ -41,7 +46,7 @@ class Subject:
     def from_row(cls, row: object) -> "Subject":
         return cls(
             id=int(row["id"]),
-            bgm_subject_id=_integer(row["bgm_subject_id"]),
+            bgm_subject_id=_optional_positive_integer(row["bgm_subject_id"]),
             name=row["name"],
             name_cn=row["name_cn"],
             summary=row["summary"],
@@ -172,7 +177,7 @@ class WorkDetail:
 @dataclass(slots=True)
 class BgmSyncCandidate:
     subject_id: int
-    bgm_subject_id: int
+    bgm_subject_id: int | None
     name: str
     name_cn: str
     ep_status: int
