@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,7 +45,7 @@ class BgmEpisodeClient:
         *,
         base_url: str = BGM_API_BASE,
         user_agent: str = BGM_USER_AGENT,
-        timeout: int = 20,
+        timeout: int = 120,
     ) -> None:
         self.token = token.strip()
         if not self.token:
@@ -59,7 +60,7 @@ class BgmEpisodeClient:
         result = EpisodeSyncResult(total=len(candidates))
         logger.info("开始批量同步 BGM 收看记录：subjects=%d", len(candidates))
         for candidate in candidates:
-            if candidate.bgm_subject_id <= 0:
+            if candidate.bgm_subject_id is None:
                 message = f"{candidate.display_title}：缺少 BGM 条目 ID，无法同步"
                 logger.error(
                     "BGM 同步失败，缺少 bgm_subject_id：subject_id=%s, title=%s",
@@ -158,7 +159,7 @@ class BgmEpisodeClient:
         rate: int | None = None,
         comment: str = "",
     ) -> int:
-        if subject_id <= 0:
+        if subject_id is None or subject_id <= 0:
             raise BgmApiError("缺少 BGM 条目 ID，无法标记为看过")
         if rate is not None and not 1 <= rate <= 10:
             raise BgmApiError("BGM 评分需要为 1 到 10 的整数")
@@ -192,7 +193,7 @@ class BgmEpisodeClient:
         local_ep_status: int,
     ) -> list[int]:
         offset = 0
-        limit = 100
+        limit = 10
         episode_ids: list[int] = []
         while True:
             payload = self._request(
@@ -268,9 +269,11 @@ class BgmEpisodeClient:
         query: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
-        url = f"{self.base_url}{path}"
+        request_path = path
         if query:
-            url = f"{url}?{urllib.parse.urlencode(query)}"
+            request_path = f"{path}?{urllib.parse.urlencode(query)}"
+        url = f"{self.base_url}{request_path}"
+        endpoint = f"{method} {path}"
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {self.token}",
@@ -286,17 +289,46 @@ class BgmEpisodeClient:
             headers=headers,
             method=method,
         )
+        started_at = time.monotonic()
+        status: int | None = None
+        logger.info(
+            "BGM 请求开始：method=%s, path=%s, timeout=%ss",
+            method,
+            request_path,
+            self.timeout,
+        )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                if response.status == 204:
-                    return None
-                raw = response.read()
-                if not raw:
-                    return None
-                return json.loads(raw.decode("utf-8"))
+                status = response.status
+                if status == 204:
+                    payload = None
+                else:
+                    raw = response.read()
+                    payload = (
+                        json.loads(raw.decode("utf-8")) if raw else None
+                    )
+            logger.info(
+                "BGM 请求成功：method=%s, path=%s, status=%s, elapsed_ms=%.1f",
+                method,
+                request_path,
+                status,
+                (time.monotonic() - started_at) * 1000,
+            )
+            return payload
         except urllib.error.HTTPError as error:
+            elapsed_ms = (time.monotonic() - started_at) * 1000
             if error.code in (401, 403):
-                raise BgmAuthError("BGM 认证失败，请检查 Token 是否有效") from error
+                logger.error(
+                    "BGM 请求认证失败：method=%s, path=%s, status=%s, "
+                    "elapsed_ms=%.1f",
+                    method,
+                    request_path,
+                    error.code,
+                    elapsed_ms,
+                )
+                raise BgmAuthError(
+                    f"BGM 认证失败，请检查 Token 是否有效：{endpoint}"
+                ) from error
             detail = ""
             try:
                 body = error.read().decode("utf-8", errors="replace")
@@ -309,8 +341,64 @@ class BgmEpisodeClient:
             except (ValueError, OSError):
                 detail = ""
             suffix = f"：{detail}" if detail else ""
-            raise BgmApiError(f"BGM 接口返回 HTTP {error.code}{suffix}") from error
+            logger.error(
+                "BGM 请求失败：method=%s, path=%s, status=%s, elapsed_ms=%.1f",
+                method,
+                request_path,
+                error.code,
+                elapsed_ms,
+            )
+            raise BgmApiError(
+                f"BGM 接口返回 HTTP {error.code}：{endpoint}{suffix}"
+            ) from error
         except urllib.error.URLError as error:
-            raise BgmApiError(f"BGM 接口连接失败：{error.reason}") from error
+            elapsed_ms = (time.monotonic() - started_at) * 1000
+            if isinstance(error.reason, TimeoutError):
+                logger.error(
+                    "BGM 请求超时：method=%s, path=%s, timeout=%ss, "
+                    "elapsed_ms=%.1f",
+                    method,
+                    request_path,
+                    self.timeout,
+                    elapsed_ms,
+                )
+                raise BgmApiError(
+                    f"BGM 接口请求超时：{endpoint}（{self.timeout} 秒）"
+                ) from error
+            logger.error(
+                "BGM 请求连接失败：method=%s, path=%s, elapsed_ms=%.1f, "
+                "reason=%s",
+                method,
+                request_path,
+                elapsed_ms,
+                error.reason,
+            )
+            raise BgmApiError(
+                f"BGM 接口连接失败：{endpoint}；{error.reason}"
+            ) from error
         except TimeoutError as error:
-            raise BgmApiError("BGM 接口请求超时") from error
+            elapsed_ms = (time.monotonic() - started_at) * 1000
+            logger.error(
+                "BGM 请求超时：method=%s, path=%s, timeout=%ss, "
+                "elapsed_ms=%.1f",
+                method,
+                request_path,
+                self.timeout,
+                elapsed_ms,
+            )
+            raise BgmApiError(
+                f"BGM 接口请求超时：{endpoint}（{self.timeout} 秒）"
+            ) from error
+        except (UnicodeError, json.JSONDecodeError) as error:
+            elapsed_ms = (time.monotonic() - started_at) * 1000
+            logger.error(
+                "BGM 请求返回的 JSON 无法解析：method=%s, path=%s, "
+                "status=%s, elapsed_ms=%.1f",
+                method,
+                request_path,
+                status,
+                elapsed_ms,
+            )
+            raise BgmApiError(
+                f"BGM 接口返回的 JSON 无法解析：{endpoint}"
+            ) from error

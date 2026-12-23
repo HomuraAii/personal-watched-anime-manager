@@ -205,6 +205,12 @@ QPushButton#cardCompleteButton:hover {
     background: #d96345;
 }
 
+QFrame#cardBusyOverlay {
+    background: rgba(20, 43, 39, 210);
+    border: 1px solid rgba(255, 255, 255, 55);
+    border-radius: 22px;
+}
+
 QComboBox, QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {
     background: #ffffff;
     color: #21312f;
@@ -792,6 +798,73 @@ QToolButton#clearRatingButton:hover:enabled {
 
 QToolButton#clearRatingButton:disabled {
     background: transparent;
+}
+
+QLabel#localOnlyBanner {
+    background: #fff2cf;
+    color: #80540a;
+    border: 1px solid #e4bd61;
+    border-radius: 6px;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QToolButton#accountHelpButton {
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    padding: 0;
+}
+
+QToolButton#accountHelpButton:hover {
+    background: #24413d;
+}
+
+QLineEdit#sidebarAccountEdit {
+    background: #0f2925;
+    color: #f4f8f7;
+    border: 1px solid #46615d;
+    border-radius: 6px;
+    padding: 7px 8px;
+}
+
+QLineEdit#sidebarAccountEdit:focus {
+    border-color: #76a69d;
+}
+
+QLabel#boundAccountLabel {
+    background: transparent;
+    color: #bfd0cc;
+    border: 0;
+    padding: 7px 0;
+    font-weight: 600;
+}
+
+QPushButton#sidebarImportButton::menu-indicator {
+    image: none;
+    width: 0;
+}
+
+QMenu#onlineScopeMenu {
+    background: #ffffff;
+    color: #21312f;
+    border: 1px solid #d6ddd7;
+    padding: 6px;
+}
+
+QMenu#onlineScopeMenu::item {
+    border-radius: 4px;
+    padding: 7px 24px 7px 8px;
+}
+
+QMenu#onlineScopeMenu::item:selected {
+    background: #dceee9;
+}
+
+QMenu#onlineScopeMenu::indicator {
+    width: 14px;
+    height: 14px;
 }
 """
 

@@ -43,7 +43,7 @@ class WorkInput:
     tags: list[str]
     staff: list[tuple[str, str]]
     cast: list[tuple[str, str]]
-    bgm_subject_id: int = -1
+    bgm_subject_id: int | None = None
 
 
 class WatchedRepository:
@@ -187,11 +187,24 @@ class WatchedRepository:
                     "SELECT id, name, name_cn, air_date FROM subject"
                 )
             }
+            existing_bgm_ids = {
+                int(row["bgm_subject_id"]): int(row["id"])
+                for row in connection.execute(
+                    "SELECT id, bgm_subject_id FROM subject "
+                    "WHERE bgm_subject_id > 0"
+                )
+            }
             tag_cache = {
                 row["name"]: int(row["id"])
                 for row in connection.execute("SELECT id, name FROM tag")
             }
             for data in items:
+                if (
+                    data.bgm_subject_id is not None
+                    and data.bgm_subject_id in existing_bgm_ids
+                ):
+                    skipped += 1
+                    continue
                 fingerprint = self._fingerprint(
                     data.name,
                     data.name_cn,
@@ -211,6 +224,8 @@ class WatchedRepository:
                     tag_cache=tag_cache,
                     remove_orphans=False,
                 )
+                if data.bgm_subject_id is not None:
+                    existing_bgm_ids[data.bgm_subject_id] = subject_id
                 existing[fingerprint] = subject_id
                 inserted += 1
         logger.info(
@@ -563,16 +578,24 @@ class WatchedRepository:
             """,
             (status_code,),
         ).fetchall()
-        return [
-            BgmSyncCandidate(
-                subject_id=int(row["subject_id"]),
-                bgm_subject_id=int(row["bgm_subject_id"]),
-                name=row["name"],
-                name_cn=row["name_cn"],
-                ep_status=int(row["ep_status"]),
+        candidates: list[BgmSyncCandidate] = []
+        for row in rows:
+            bgm_subject_id = (
+                int(row["bgm_subject_id"])
+                if row["bgm_subject_id"] is not None
+                and int(row["bgm_subject_id"]) > 0
+                else None
             )
-            for row in rows
-        ]
+            candidates.append(
+                BgmSyncCandidate(
+                    subject_id=int(row["subject_id"]),
+                    bgm_subject_id=bgm_subject_id,
+                    name=row["name"],
+                    name_cn=row["name_cn"],
+                    ep_status=int(row["ep_status"]),
+                )
+            )
+        return candidates
 
     def list_tags(
         self,

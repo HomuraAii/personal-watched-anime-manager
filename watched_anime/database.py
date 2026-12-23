@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+
+logger = logging.getLogger(__name__)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +41,11 @@ class Database:
         schema_path = Path(__file__).with_name("schema.sql")
         schema_sql = schema_path.read_text(encoding="utf-8")
         self.connection.executescript(schema_sql)
+        self._add_bgm_subject_id_if_missing()
+        self._ensure_bgm_subject_id_unique_index()
+        self.connection.commit()
+
+    def _add_bgm_subject_id_if_missing(self) -> None:
         columns = {
             row["name"]
             for row in self.connection.execute("PRAGMA table_info(subject)")
@@ -44,9 +53,20 @@ class Database:
         if "bgm_subject_id" not in columns:
             self.connection.execute(
                 "ALTER TABLE subject ADD COLUMN "
-                "bgm_subject_id INTEGER NOT NULL DEFAULT -1"
+                "bgm_subject_id INTEGER DEFAULT NULL"
             )
-        self.connection.commit()
+
+    def _ensure_bgm_subject_id_unique_index(self) -> None:
+        try:
+            self.connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_bgm_subject_id "
+                "ON subject (bgm_subject_id)"
+            )
+        except sqlite3.IntegrityError as error:
+            logger.warning(
+                "数据库存在重复的 bgm_subject_id，未创建唯一索引：%s",
+                error,
+            )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

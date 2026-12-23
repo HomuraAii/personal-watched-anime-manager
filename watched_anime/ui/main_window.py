@@ -4,6 +4,7 @@ import logging
 import math
 from pathlib import Path
 
+from PySide6.QtGui import QAction
 from PySide6.QtCore import (
     QByteArray,
     QObject,
@@ -25,15 +26,19 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMainWindow,
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from watched_anime.bgm_importer import BgmFolderImporter
+from watched_anime.bgm_collections import BgmCollectionClient
 from watched_anime.bgm_episode_sync import (
     BgmApiError,
     BgmEpisodeClient,
@@ -62,6 +67,31 @@ from watched_anime.ui.window_utils import enable_rounded_window
 
 
 logger = logging.getLogger(__name__)
+
+
+class _HoverHelpButton(QToolButton):
+    def enterEvent(self, event: object) -> None:
+        super().enterEvent(event)
+        QToolTip.showText(
+            self.mapToGlobal(self.rect().bottomLeft() + QPoint(0, 4)),
+            self.toolTip(),
+            self,
+            self.rect(),
+        )
+
+    def leaveEvent(self, event: object) -> None:
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+
+class _CheckableMenu(QMenu):
+    def mouseReleaseEvent(self, event: object) -> None:
+        action = self.activeAction()
+        if action is not None and action.isCheckable():
+            action.toggle()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class _BgmEpisodeSyncWorker(QObject):
@@ -138,6 +168,30 @@ class _BgmWatchedWorker(QObject):
             )
 
 
+class _BgmCollectionImportWorker(QObject):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, username: str, collection_types: list[int]) -> None:
+        super().__init__()
+        self._username = username
+        self._collection_types = collection_types
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            collections = BgmCollectionClient().fetch_all(
+                self._username, self._collection_types
+            )
+        except BgmApiError as error:
+            self.failed.emit(str(error))
+        except Exception:
+            logger.exception("在线读取 BGM 收藏时发生异常")
+            self.failed.emit("在线同步失败，请查看日志文件")
+        else:
+            self.succeeded.emit(collections)
+
+
 class MainWindow(QMainWindow):
     NAV_ICONS = {
         1: "fa6s.heart",
@@ -164,6 +218,10 @@ class MainWindow(QMainWindow):
         self._bgm_sync_worker: _BgmEpisodeSyncWorker | None = None
         self._bgm_watched_thread: QThread | None = None
         self._bgm_watched_worker: _BgmWatchedWorker | None = None
+        self._active_watched_subject_id: int | None = None
+        self._completing_subject_ids: set[int] = set()
+        self._bgm_import_thread: QThread | None = None
+        self._bgm_import_worker: _BgmCollectionImportWorker | None = None
         self._watched_result_drafts: dict[int, tuple[int, str]] = {}
         self.current_status_code = int(settings.value("last_status", 1))
         if self.current_status_code not in WATCHED_STATUSES:
@@ -241,6 +299,84 @@ class MainWindow(QMainWindow):
             layout.addWidget(button)
 
         layout.addStretch()
+        account_header = QHBoxLayout()
+        account_header.setSpacing(5)
+        account_label = QLabel("username/UID 绑定")
+        account_label.setObjectName("sideNote")
+        account_header.addWidget(account_label)
+        account_help = _HoverHelpButton()
+        account_help.setObjectName("accountHelpButton")
+        account_help.setAutoRaise(True)
+        account_help.setIcon(icon("fa6s.circle-question", "#bfd0cc"))
+        account_help.setIconSize(QSize(16, 16))
+        account_help.setFixedSize(26, 26)
+        account_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        account_help.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        account_help.setToolTip("bgm设置了用户名之后无法使用 UID")
+        account_header.addWidget(account_help)
+        account_header.addStretch()
+        layout.addLayout(account_header)
+
+        saved_username = str(self.settings.value("bgm_username", "") or "")
+        self.account_edit_host = QWidget()
+        account_row = QHBoxLayout(self.account_edit_host)
+        account_row.setContentsMargins(0, 0, 0, 0)
+        account_row.setSpacing(6)
+        self.bgm_username_edit = QLineEdit(saved_username)
+        self.bgm_username_edit.setObjectName("sidebarAccountEdit")
+        self.bgm_username_edit.returnPressed.connect(self._bind_bgm_username)
+        account_row.addWidget(self.bgm_username_edit, 1)
+        bind_button = QPushButton("绑定")
+        bind_button.setObjectName("sidebarImportButton")
+        bind_button.setFixedWidth(52)
+        bind_button.clicked.connect(self._bind_bgm_username)
+        account_row.addWidget(bind_button)
+        layout.addWidget(self.account_edit_host)
+
+        self.account_bound_host = QWidget()
+        bound_row = QHBoxLayout(self.account_bound_host)
+        bound_row.setContentsMargins(0, 0, 0, 0)
+        bound_row.setSpacing(6)
+        self.bound_account_label = QLabel()
+        self.bound_account_label.setObjectName("boundAccountLabel")
+        self.bound_account_label.setWordWrap(True)
+        bound_row.addWidget(self.bound_account_label, 1)
+        change_button = QPushButton("更换")
+        change_button.setObjectName("sidebarImportButton")
+        change_button.setFixedWidth(52)
+        change_button.clicked.connect(
+            lambda: self._set_bgm_account_editing(True)
+        )
+        bound_row.addWidget(change_button)
+        layout.addWidget(self.account_bound_host)
+        self._set_bgm_account_editing(not saved_username, focus=False)
+
+        self.online_scope_button = QPushButton()
+        self.online_scope_button.setObjectName("sidebarImportButton")
+        self.online_scope_button.setIcon(icon("fa6s.chevron-down", "#d9e5e2"))
+        self.online_scope_button.setIconSize(QSize(12, 12))
+        scope_menu = _CheckableMenu(self.online_scope_button)
+        scope_menu.setObjectName("onlineScopeMenu")
+        self.online_scope_button.setMenu(scope_menu)
+        self.online_status_actions: dict[int, QAction] = {}
+        for code, label in WATCHED_STATUSES.items():
+            action = QAction(label, scope_menu)
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(self._update_online_scope)
+            scope_menu.addAction(action)
+            self.online_status_actions[code] = action
+        layout.addWidget(self.online_scope_button)
+
+        self.online_import_button = QPushButton("从 BGM 在线同步")
+        self.online_import_button.setObjectName("sidebarImportButton")
+        self.online_import_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.online_import_button.setIcon(icon("fa6s.cloud-arrow-down", "#d9e5e2"))
+        self.online_import_button.setIconSize(QSize(14, 14))
+        self.online_import_button.clicked.connect(self._start_online_import)
+        layout.addWidget(self.online_import_button)
+        self._update_online_scope()
+
         note = QLabel("本地数据 · SQLite")
         note.setObjectName("sideNote")
         layout.addWidget(note)
@@ -302,6 +438,13 @@ class MainWindow(QMainWindow):
         self.sort_combo.currentIndexChanged.connect(self._sort_changed)
         header.addWidget(self.sort_combo)
         layout.addLayout(header)
+
+        self.local_only_banner = QLabel(
+            "未添加bgm token参数启动，当前只操作本地数据库"
+        )
+        self.local_only_banner.setObjectName("localOnlyBanner")
+        self.local_only_banner.setVisible(not self._bgm_token.strip())
+        layout.addWidget(self.local_only_banner)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(14)
@@ -538,6 +681,8 @@ class MainWindow(QMainWindow):
 
     def _add_card(self, item: WorkListItem) -> None:
         card = AnimeCard(item, self.image_loader, self.grid_host)
+        if item.subject_id in self._completing_subject_ids:
+            card.set_completing(True)
         card.increment_requested.connect(self._increment_episode)
         card.complete_requested.connect(self._open_watched_result)
         card.detail_requested.connect(self._open_detail)
@@ -560,15 +705,6 @@ class MainWindow(QMainWindow):
                 "info",
             )
             return
-        if not self._bgm_token.strip():
-            show_message(
-                self,
-                "无法标记看过",
-                "未提供 BGM Token。请使用 --bgm-token <token> 参数启动程序。",
-                "warning",
-            )
-            return
-
         detail = self.repository.get_detail(subject_id)
         if detail is None:
             show_message(self, "无法标记看过", "没有找到这部作品。", "warning")
@@ -582,7 +718,7 @@ class MainWindow(QMainWindow):
                 "info",
             )
             return
-        if detail.subject.bgm_subject_id <= 0:
+        if self._bgm_token.strip() and detail.subject.bgm_subject_id is None:
             show_message(
                 self,
                 "无法标记看过",
@@ -613,8 +749,29 @@ class MainWindow(QMainWindow):
             return
 
         self._watched_result_drafts[subject_id] = dialog.draft
+        if not self._bgm_token.strip():
+            try:
+                self.repository.complete_work(
+                    subject_id, rate=dialog.rate, comment=dialog.comment
+                )
+            except Exception as error:
+                logger.exception("本地标记看过失败")
+                show_message(self, "保存失败", str(error), "error")
+                return
+            self._watched_result_drafts.pop(subject_id, None)
+            self.reload_data(preserve_scroll=True)
+            show_message(
+                self,
+                "已标记为看过",
+                "本地数据已更新，未操作 BGM。",
+                "info",
+            )
+            return
+
         self.sync_bgm_button.setEnabled(False)
         self.sync_bgm_button.setText("正在标记看过...")
+        self._active_watched_subject_id = subject_id
+        self._set_card_completing(subject_id, True)
         thread = QThread(self)
         worker = _BgmWatchedWorker(
             self._bgm_token,
@@ -754,6 +911,144 @@ class MainWindow(QMainWindow):
             return documents
         return str(Path.home())
 
+    def _save_bgm_username(self) -> str:
+        username = self.bgm_username_edit.text().strip()
+        if not username:
+            show_message(
+                self,
+                "缺少 BGM 用户名",
+                "请先输入 BGM 用户名或 UID。",
+                "warning",
+            )
+            self.bgm_username_edit.setFocus()
+            return ""
+        self.settings.setValue("bgm_username", username)
+        self._set_bgm_account_editing(False)
+        return username
+
+    def _set_bgm_account_editing(self, editing: bool, *, focus: bool = True) -> None:
+        self.account_edit_host.setVisible(editing)
+        self.account_bound_host.setVisible(not editing)
+        if editing:
+            if focus:
+                self.bgm_username_edit.setFocus()
+                self.bgm_username_edit.selectAll()
+            return
+        username = self.bgm_username_edit.text().strip()
+        self.bound_account_label.setText(f"已绑定：{username}")
+        self.bound_account_label.setToolTip(username)
+
+    def _bind_bgm_username(self) -> None:
+        username = self._save_bgm_username()
+        if not username:
+            return
+        logger.info("绑定 BGM 用户名/UID：%s", username)
+        show_message(self, "绑定成功", "下次启动时会自动读取。", "info")
+
+    def _selected_online_status_codes(self) -> list[int]:
+        return sorted(
+            code
+            for code, action in self.online_status_actions.items()
+            if action.isChecked()
+        )
+
+    def _update_online_scope(self) -> None:
+        selected = self._selected_online_status_codes()
+        if len(selected) == len(WATCHED_STATUSES):
+            text = "同步状态：全部"
+        elif not selected:
+            text = "同步状态：未选择"
+        elif len(selected) == 1:
+            text = f"同步状态：{WATCHED_STATUSES[selected[0]]}"
+        else:
+            text = f"同步状态：已选 {len(selected)} 种"
+        self.online_scope_button.setText(text)
+        if hasattr(self, "online_import_button"):
+            self.online_import_button.setEnabled(bool(selected))
+
+    def _start_online_import(self) -> None:
+        if self._bgm_operation_running():
+            show_message(
+                self,
+                "正在同步",
+                "请等待当前 BGM 操作完成后再试。",
+                "info",
+            )
+            return
+        selected_types = self._selected_online_status_codes()
+        if not selected_types:
+            show_message(
+                self,
+                "未选择同步状态",
+                "请至少选择一种观看状态。",
+                "warning",
+            )
+            return
+        username = self._save_bgm_username()
+        if not username:
+            return
+
+        logger.info("开始在线同步 BGM 收藏：username=%s", username)
+        self.online_import_button.setEnabled(False)
+        self.online_import_button.setText("正在在线同步...")
+        self.online_scope_button.setEnabled(False)
+        self.import_button.setEnabled(False)
+        thread = QThread(self)
+        worker = _BgmCollectionImportWorker(username, selected_types)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._online_import_succeeded)
+        worker.failed.connect(self._online_import_failed)
+        worker.succeeded.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        worker.succeeded.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
+        thread.finished.connect(self._online_import_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._bgm_import_thread = thread
+        self._bgm_import_worker = worker
+        thread.start()
+
+    @Slot(object)
+    def _online_import_succeeded(self, collections: object) -> None:
+        try:
+            result = BgmFolderImporter(self.repository).import_collections(
+                collections
+            )
+        except Exception as error:
+            logger.exception("在线收藏写入本地数据库失败")
+            show_message(self, "在线同步失败", str(error), "error")
+            return
+
+        self._apply_sort_order("desc")
+        self.current_page = 1
+        self.reload_data()
+        total = sum(len(records) for records in collections.values())
+        status_text = "、".join(
+            WATCHED_STATUSES[code] for code in sorted(collections)
+        )
+        details = (
+            f"同步范围：{status_text}\n"
+            f"在线读取：{total} 条\n"
+            f"新增作品：{result.inserted} 部\n"
+            f"重复记录已拒绝：{result.skipped} 部\n"
+            f"忽略无效记录：{result.invalid} 条"
+        )
+        show_message(self, "在线同步完成", details, "info")
+
+    @Slot(str)
+    def _online_import_failed(self, message: str) -> None:
+        show_message(self, "在线同步失败", message, "error")
+
+    @Slot()
+    def _online_import_thread_finished(self) -> None:
+        self._bgm_import_thread = None
+        self._bgm_import_worker = None
+        self.online_scope_button.setEnabled(True)
+        self._update_online_scope()
+        self.online_import_button.setText("从 BGM 在线同步")
+        self.import_button.setEnabled(True)
+
     def _start_bgm_sync(self) -> None:
         if self._bgm_operation_running():
             return
@@ -826,6 +1121,7 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _bgm_watched_succeeded(self, result: object) -> None:
         subject_id, rate, comment, episodes_marked = result
+        self._set_card_completing(subject_id, False)
         try:
             self.repository.complete_work(
                 subject_id, rate=rate, comment=comment
@@ -850,19 +1146,41 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _bgm_watched_failed(self, message: str) -> None:
+        if self._active_watched_subject_id is not None:
+            self._set_card_completing(
+                self._active_watched_subject_id, False
+            )
         show_message(self, "标记看过失败", message, "error")
 
     @Slot()
     def _bgm_watched_thread_finished(self) -> None:
         self._bgm_watched_thread = None
         self._bgm_watched_worker = None
+        for subject_id in list(self._completing_subject_ids):
+            self._set_card_completing(subject_id, False)
+        self._active_watched_subject_id = None
         self.sync_bgm_button.setEnabled(True)
         self.sync_bgm_button.setText("同步收看记录至 BGM")
+
+    def _set_card_completing(
+        self, subject_id: int, completing: bool
+    ) -> None:
+        if completing:
+            self._completing_subject_ids.add(subject_id)
+        else:
+            self._completing_subject_ids.discard(subject_id)
+        for card in self.grid_host.findChildren(AnimeCard):
+            if card.item.subject_id == subject_id:
+                card.set_completing(completing)
 
     def _bgm_operation_running(self) -> bool:
         return any(
             thread is not None and thread.isRunning()
-            for thread in (self._bgm_sync_thread, self._bgm_watched_thread)
+            for thread in (
+                self._bgm_sync_thread,
+                self._bgm_watched_thread,
+                self._bgm_import_thread,
+            )
         )
 
     def closeEvent(self, event: object) -> None:

@@ -873,6 +873,54 @@ class ClickableLabel(QLabel):
         super().mouseReleaseEvent(event)
 
 
+class BusySpinner(QWidget):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        color: str = "#ffffff",
+        size: int = 24,
+    ) -> None:
+        super().__init__(parent)
+        self._color = QColor(color)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._advance)
+        self.setFixedSize(size, size)
+        self.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+
+    def start(self) -> None:
+        self.show()
+        self.raise_()
+        self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.hide()
+
+    def _advance(self) -> None:
+        self._angle = (self._angle + 24) % 360
+        self.update()
+
+    def paintEvent(self, event: object) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect().adjusted(3, 3, -3, -3)
+        track = QColor(self._color)
+        track.setAlpha(65)
+        track_pen = QPen(track, 2.5)
+        track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(track_pen)
+        painter.drawEllipse(rect)
+        arc_pen = QPen(self._color, 2.5)
+        arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(arc_pen)
+        painter.drawArc(rect, -self._angle * 16, 270 * 16)
+
+
 class AnimeCard(QFrame):
     increment_requested = Signal("qint64")
     complete_requested = Signal("qint64")
@@ -911,9 +959,26 @@ class AnimeCard(QFrame):
             item.display_title, self, cover=True, clickable=True
         )
         self.poster.setFixedSize(self.POSTER_WIDTH, self.POSTER_HEIGHT)
-        self.poster.setToolTip("查看大图")
         self.poster.clicked.connect(self._open_image)
         layout.addWidget(self.poster)
+
+        self.completing_overlay = QFrame(self.poster)
+        self.completing_overlay.setObjectName("cardBusyOverlay")
+        self.completing_overlay.setFixedSize(44, 44)
+        self.completing_overlay.move(
+            (self.POSTER_WIDTH - 44) // 2,
+            (self.POSTER_HEIGHT - 44) // 2,
+        )
+        self.completing_overlay.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        )
+        self.completing_spinner = BusySpinner(
+            self.completing_overlay, size=24
+        )
+        self.completing_spinner.move(10, 10)
+        self.completing_spinner.hide()
+        self.completing_overlay.hide()
+        self._completing = False
 
         self.increment_button = QPushButton("+1", self.poster)
         self.increment_button.setObjectName("incrementButton")
@@ -931,9 +996,6 @@ class AnimeCard(QFrame):
         )
         if completed:
             self.increment_button.setEnabled(False)
-            self.increment_button.setToolTip("已完成全部集数")
-        else:
-            self.increment_button.setToolTip("已完成集数 +1")
 
         body = QVBoxLayout()
         body.setContentsMargins(13, 11, 13, 0)
@@ -957,7 +1019,6 @@ class AnimeCard(QFrame):
         self.title_label.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         )
-        self.title_label.setToolTip(item.display_title)
         self.title_label.clicked.connect(
             lambda: self.detail_requested.emit(self.item.subject_id)
         )
@@ -980,18 +1041,20 @@ class AnimeCard(QFrame):
         )
         meta_row.addWidget(meta)
         meta_row.addStretch()
-        self.complete_button = QPushButton("看过")
+        show_complete_button = (
+            item.watched_status_code == 3
+            and item.total_episodes > 0
+            and item.ep_status == item.total_episodes
+        )
+        self.complete_button = QPushButton("看过", self)
         self.complete_button.setObjectName("cardCompleteButton")
         self.complete_button.setFixedSize(52, 26)
         self.complete_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.complete_button.setToolTip("标记为看过")
-        self.complete_button.setVisible(
-            item.total_episodes > 0 and item.ep_status == item.total_episodes
-        )
         self.complete_button.clicked.connect(
             lambda: self.complete_requested.emit(self.item.subject_id)
         )
         meta_row.addWidget(self.complete_button)
+        self.complete_button.setVisible(show_complete_button)
         body.addLayout(meta_row)
 
         progress = QProgressBar()
@@ -1022,6 +1085,23 @@ class AnimeCard(QFrame):
         self.image_requested.emit(
             self.item.subject_id, self.item.image_url, self.item.display_title
         )
+
+    def set_completing(self, completing: bool) -> None:
+        self._completing = completing
+        self.complete_button.setText("" if completing else "看过")
+        self.complete_button.setEnabled(not completing)
+        self.complete_button.setCursor(
+            Qt.CursorShape.BusyCursor
+            if completing
+            else Qt.CursorShape.PointingHandCursor
+        )
+        if completing:
+            self.completing_overlay.show()
+            self.completing_overlay.raise_()
+            self.completing_spinner.start()
+            return
+        self.completing_spinner.stop()
+        self.completing_overlay.hide()
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if event.type() in (QEvent.Type.Enter, QEvent.Type.Leave):

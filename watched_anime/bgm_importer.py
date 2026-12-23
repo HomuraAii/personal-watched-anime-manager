@@ -76,13 +76,7 @@ class BgmFolderImporter:
                 logger.warning("JSON 缺少 data 数组：file=%s", path)
                 continue
             result.files_read += 1
-            # Source arrays are already ordered newest-first. Insert in reverse
-            # so newly generated Snowflake IDs sort back into the source order.
-            for record in reversed(records):
-                try:
-                    works.append(self._convert(record, status_code))
-                except (TypeError, ValueError, KeyError):
-                    result.invalid += 1
+            works.extend(self._convert_records(records, status_code, result))
 
         result.inserted, result.skipped = self.repository.import_many(works)
         logger.info(
@@ -95,6 +89,37 @@ class BgmFolderImporter:
         for error in result.errors:
             logger.warning("导入错误：%s", error)
         return result
+
+    def import_collections(
+        self, collections: dict[int, list[dict[str, Any]]]
+    ) -> ImportResult:
+        result = ImportResult()
+        works: list[WorkInput] = []
+        for status_code in range(1, 6):
+            records = collections.get(status_code, [])
+            works.extend(self._convert_records(records, status_code, result))
+
+        result.inserted, result.skipped = self.repository.import_many(works)
+        logger.info(
+            "BGM 在线收藏导入完成：inserted=%d, rejected=%d, invalid=%d",
+            result.inserted,
+            result.skipped,
+            result.invalid,
+        )
+        return result
+
+    def _convert_records(
+        self, records: list[dict[str, Any]], status_code: int, result: ImportResult
+    ) -> list[WorkInput]:
+        works: list[WorkInput] = []
+        # Source arrays are newest-first. Reverse them so generated IDs retain
+        # the same order after the repository sorts them newest-first again.
+        for record in reversed(records):
+            try:
+                works.append(self._convert(record, status_code))
+            except (TypeError, ValueError, KeyError):
+                result.invalid += 1
+        return works
 
     def _convert(self, raw: Any, status_code: int) -> WorkInput:
         if not isinstance(raw, dict):
@@ -163,9 +188,9 @@ class BgmFolderImporter:
         )
 
     @classmethod
-    def _positive_id(cls, value: Any) -> int:
+    def _positive_id(cls, value: Any) -> int | None:
         number = cls._integer(value)
-        return number if number > 0 else -1
+        return number if number > 0 else None
 
     @staticmethod
     def _text(value: Any) -> str:
