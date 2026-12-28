@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from watched_anime.constants import subject_type_label, watched_status_label
+from watched_anime.constants import (
+    WATCHED_STATUSES,
+    subject_type_label,
+    watched_status_label,
+)
 from watched_anime.database import Database
 from watched_anime.models import (
     BgmSyncCandidate,
@@ -45,6 +49,24 @@ class WorkInput:
     cast: list[tuple[str, str]]
     bgm_subject_id: int | None = None
     base_subject_staff: str = "[]"
+
+
+@dataclass(slots=True)
+class SeasonWorkInput:
+    name: str
+    name_cn: str
+    summary: str
+    image_url: str
+    air_date: str
+    total_episodes: int
+    total_volumes: int
+    score: float
+    subject_type_code: int
+    tags: list[str]
+    bgm_subject_id: int | None = None
+    base_subject_staff: str = "[]"
+    staff: list[tuple[str, str]] = field(default_factory=list)
+    cast: list[tuple[str, str]] = field(default_factory=list)
 
 
 class WatchedRepository:
@@ -122,6 +144,130 @@ class WatchedRepository:
         ).fetchall()
         return [WorkListItem.from_row(row) for row in rows], total
 
+    def list_season_subjects(
+        self,
+        page: int = 1,
+        page_size: int = 30,
+        *,
+        search: str = "",
+        sort_order: str = "desc",
+    ) -> tuple[list[WorkListItem], int]:
+        current_page = max(int(page), 1)
+        current_page_size = min(max(int(page_size), 1), 30)
+        keyword = search.strip().lower()
+        search_sql = ""
+        search_params: tuple[str, ...] = ()
+        if keyword:
+            search_sql = (
+                " AND (instr(lower(s.name), ?) > 0 "
+                "OR instr(lower(s.name_cn), ?) > 0)"
+            )
+            search_params = (keyword, keyword)
+        total_row = self.db.connection.execute(
+            f"""
+            SELECT COUNT(*) AS total
+            FROM subject s
+            LEFT JOIN watched_record w ON w.subject_id = s.id
+            WHERE w.id IS NULL
+              {search_sql}
+            """,
+            search_params,
+        ).fetchone()
+        total = int(total_row["total"])
+        offset = (current_page - 1) * current_page_size
+        direction = "ASC" if sort_order.lower() == "asc" else "DESC"
+        rows = self.db.connection.execute(
+            f"""
+            SELECT s.id AS subject_id,
+                   s.name,
+                   s.name_cn,
+                   s.image_url,
+                   s.image_url_local,
+                   s.total_episodes,
+                   -1 AS ep_status,
+                   -1 AS watched_status_code
+            FROM subject s
+            LEFT JOIN watched_record w ON w.subject_id = s.id
+            WHERE w.id IS NULL
+              {search_sql}
+            ORDER BY s.sys_update_time {direction}, s.id {direction}
+            LIMIT ? OFFSET ?
+            """,
+            (*search_params, current_page_size, offset),
+        ).fetchall()
+        return [WorkListItem.from_row(row) for row in rows], total
+
+    def count_season_subjects(self) -> int:
+        row = self.db.connection.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM subject s
+            LEFT JOIN watched_record w ON w.subject_id = s.id
+            WHERE w.id IS NULL
+            """
+        ).fetchone()
+        return int(row["total"])
+
+    def delete_unmarked_subjects(self, months: int = 3) -> int:
+        if months < 1:
+            raise ValueError("清理月数需要大于 0")
+        modifier = f"-{months} months"
+        with self.db.transaction() as connection:
+            cutoff_row = connection.execute(
+                "SELECT datetime('now', 'localtime', ?) AS cutoff",
+                (modifier,),
+            ).fetchone()
+            cutoff = str(cutoff_row["cutoff"])
+            rows = connection.execute(
+                """
+                SELECT s.id
+                FROM subject s
+                LEFT JOIN watched_record w ON w.subject_id = s.id
+                WHERE w.id IS NULL
+                  AND s.sys_update_time <= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            subject_ids = [int(row["id"]) for row in rows]
+            for subject_id in subject_ids:
+                for table in (
+                    "subject_tag",
+                    "subject_staff",
+                    "subject_cast",
+                ):
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE subject_id = ?",
+                        (subject_id,),
+                    )
+                connection.execute(
+                    "DELETE FROM subject WHERE id = ?",
+                    (subject_id,),
+                )
+            if subject_ids:
+                connection.execute(
+                    "DELETE FROM tag WHERE id NOT IN "
+                    "(SELECT DISTINCT tag_id FROM subject_tag)"
+                )
+                connection.execute(
+                    "DELETE FROM staff WHERE id NOT IN "
+                    "(SELECT DISTINCT staff_id FROM subject_staff)"
+                )
+                connection.execute(
+                    "DELETE FROM cast WHERE id NOT IN "
+                    "(SELECT DISTINCT cast_id FROM subject_cast)"
+                )
+        if subject_ids:
+            try:
+                self.db.connection.execute("VACUUM")
+            except sqlite3.Error as error:
+                logger.warning("清理后回收数据库空间失败：%s", error)
+        logger.info(
+            "清理未标记作品完成：months=%d, deleted=%d",
+            months,
+            len(subject_ids),
+        )
+        return len(subject_ids)
+
     def get_detail(self, subject_id: int) -> WorkDetail | None:
         subject_row = self.db.connection.execute(
             "SELECT * FROM subject WHERE id = ?", (subject_id,)
@@ -129,8 +275,22 @@ class WatchedRepository:
         record_row = self.db.connection.execute(
             "SELECT * FROM watched_record WHERE subject_id = ?", (subject_id,)
         ).fetchone()
-        if subject_row is None or record_row is None:
+        if subject_row is None:
             return None
+        if record_row is None:
+            record = WatchedRecord(
+                id=-1,
+                subject_id=subject_id,
+                watched_status="",
+                watched_status_code=-1,
+                ep_status=-1,
+                vol_status=-1,
+                rate=-1.0,
+                comment="",
+                is_private=-1,
+            )
+        else:
+            record = WatchedRecord.from_row(record_row)
 
         tag_rows = self.db.connection.execute(
             """
@@ -172,7 +332,7 @@ class WatchedRepository:
         ).fetchall()
         return WorkDetail(
             subject=Subject.from_row(subject_row),
-            record=WatchedRecord.from_row(record_row),
+            record=record,
             tags=[TagItem.from_row(row) for row in tag_rows],
             staff=[StaffItem.from_row(row) for row in staff_rows],
             cast=[CastItem.from_row(row) for row in cast_rows],
@@ -265,6 +425,88 @@ class WatchedRepository:
         )
         return inserted, skipped
 
+    def import_season_many(
+        self, items: Iterable[SeasonWorkInput]
+    ) -> tuple[int, int]:
+        inserted = 0
+        skipped = 0
+        with self.db.transaction() as connection:
+            existing = {
+                self._fingerprint(
+                    row["name"],
+                    row["name_cn"],
+                    row["air_date"],
+                ): int(row["id"])
+                for row in connection.execute(
+                    "SELECT id, name, name_cn, air_date FROM subject"
+                )
+            }
+            existing_bgm_ids = {
+                int(row["bgm_subject_id"]): int(row["id"])
+                for row in connection.execute(
+                    "SELECT id, bgm_subject_id FROM subject "
+                    "WHERE bgm_subject_id > 0"
+                )
+            }
+            tag_cache = {
+                row["name"]: int(row["id"])
+                for row in connection.execute("SELECT id, name FROM tag")
+            }
+            staff_cache = {
+                row["name"]: int(row["id"])
+                for row in connection.execute("SELECT id, name FROM staff")
+            }
+            cast_cache = {
+                row["name"]: int(row["id"])
+                for row in connection.execute("SELECT id, name FROM cast")
+            }
+            for data in items:
+                subject_id = None
+                if (
+                    data.bgm_subject_id is not None
+                    and data.bgm_subject_id in existing_bgm_ids
+                ):
+                    subject_id = existing_bgm_ids[data.bgm_subject_id]
+                else:
+                    fingerprint = self._fingerprint(
+                        data.name,
+                        data.name_cn,
+                        data.air_date,
+                    )
+                    subject_id = existing.get(fingerprint)
+
+                if subject_id is not None:
+                    skipped += 1
+                    continue
+
+                subject_id = next_id()
+                self._insert_subject(connection, subject_id, data)
+                self._insert_relations(
+                    connection,
+                    subject_id,
+                    data,
+                    tag_cache=tag_cache,
+                    staff_cache=staff_cache,
+                    cast_cache=cast_cache,
+                    remove_orphans=False,
+                )
+                if data.bgm_subject_id is not None:
+                    existing_bgm_ids[data.bgm_subject_id] = subject_id
+                existing[
+                    self._fingerprint(
+                        data.name,
+                        data.name_cn,
+                        data.air_date,
+                    )
+                ] = subject_id
+                inserted += 1
+        logger.info(
+            "当季新番写入完成：inserted=%d, rejected_existing=%d",
+            inserted,
+            skipped,
+        )
+        return inserted, skipped
+
     def update_work(self, subject_id: int, data: WorkInput) -> None:
         with self.db.transaction() as connection:
             connection.execute(
@@ -304,7 +546,8 @@ class WatchedRepository:
                 (subject_id,),
             ).fetchone()
             if existing is None:
-                self._insert_record(connection, subject_id, data)
+                if data.watched_status_code in WATCHED_STATUSES:
+                    self._insert_record(connection, subject_id, data)
             else:
                 connection.execute(
                     """
@@ -468,7 +711,10 @@ class WatchedRepository:
         )
 
     def _insert_record(
-        self, connection: sqlite3.Connection, subject_id: int, data: WorkInput
+        self,
+        connection: sqlite3.Connection,
+        subject_id: int,
+        data: WorkInput,
     ) -> None:
         connection.execute(
             """
@@ -492,7 +738,10 @@ class WatchedRepository:
         )
 
     def _insert_subject(
-        self, connection: sqlite3.Connection, subject_id: int, data: WorkInput
+        self,
+        connection: sqlite3.Connection,
+        subject_id: int,
+        data: WorkInput | SeasonWorkInput,
     ) -> None:
         connection.execute(
             """
@@ -558,7 +807,7 @@ class WatchedRepository:
         self,
         connection: sqlite3.Connection,
         subject_id: int,
-        data: WorkInput,
+        data: WorkInput | SeasonWorkInput,
         *,
         tag_cache: dict[str, int] | None,
         staff_cache: dict[str, int] | None,

@@ -3,7 +3,18 @@ from __future__ import annotations
 import hashlib
 import html
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -196,12 +207,44 @@ class PosterLabel(QWidget):
         self._placeholder_text = placeholder_text.strip() or "未"
         self._cover = cover
         self._clickable = clickable
+        self._image_opacity = 1.0
+        self._opacity_animation = QPropertyAnimation(
+            self,
+            b"imageOpacity",
+            self,
+        )
+        self._opacity_animation.setDuration(240)
+        self._opacity_animation.setEasingCurve(
+            QEasingCurve.Type.OutCubic
+        )
         if clickable:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
+    def _get_image_opacity(self) -> float:
+        return self._image_opacity
+
+    def _set_image_opacity(self, value: float) -> None:
+        self._image_opacity = max(0.0, min(float(value), 1.0))
+        self.update()
+
+    imageOpacity = Property(
+        float,
+        _get_image_opacity,
+        _set_image_opacity,
+    )
+
     def set_pixmap(self, pixmap: object | None) -> None:
+        self._opacity_animation.stop()
         self._pixmap = pixmap
+        if pixmap is not None and not pixmap.isNull():
+            self._image_opacity = 0.0
+            self._opacity_animation.setStartValue(0.0)
+            self._opacity_animation.setEndValue(1.0)
+            self.update()
+            self._opacity_animation.start()
+            return
+        self._image_opacity = 1.0
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -225,19 +268,54 @@ class PosterLabel(QWidget):
 
         if self._pixmap is not None and not self._pixmap.isNull():
             painter.fillRect(self.rect(), QColor("#273936"))
+            painter.save()
+            painter.setOpacity(self._image_opacity)
             if self._cover:
-                painter.drawPixmap(self.rect(), self._pixmap)
+                self._draw_cover_pixmap(painter, self._pixmap)
             else:
-                scaled = self._pixmap.scaled(
-                    self.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                x = (self.width() - scaled.width()) // 2
-                y = (self.height() - scaled.height()) // 2
-                painter.drawPixmap(x, y, scaled)
+                self._draw_fitted_pixmap(painter, self._pixmap)
+            painter.restore()
             return
 
+        self._paint_placeholder(painter)
+
+    def _draw_cover_pixmap(
+        self,
+        painter: QPainter,
+        pixmap: QPixmap,
+    ) -> None:
+        if pixmap.isNull() or self.width() <= 0 or self.height() <= 0:
+            return
+        scaled_size = pixmap.size().scaled(
+            self.size(),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        )
+        x = (self.width() - scaled_size.width()) // 2
+        y = (self.height() - scaled_size.height()) // 2
+        painter.drawPixmap(
+            QRect(QPoint(x, y), scaled_size),
+            pixmap,
+        )
+
+    def _draw_fitted_pixmap(
+        self,
+        painter: QPainter,
+        pixmap: QPixmap,
+    ) -> None:
+        if pixmap.isNull() or self.width() <= 0 or self.height() <= 0:
+            return
+        scaled_size = pixmap.size().scaled(
+            self.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+        x = (self.width() - scaled_size.width()) // 2
+        y = (self.height() - scaled_size.height()) // 2
+        painter.drawPixmap(
+            QRect(QPoint(x, y), scaled_size),
+            pixmap,
+        )
+
+    def _paint_placeholder(self, painter: QPainter) -> None:
         digest = hashlib.md5(
             self._placeholder_text.encode("utf-8"), usedforsecurity=False
         ).digest()
@@ -928,9 +1006,9 @@ class AnimeCard(QFrame):
     image_requested = Signal("qint64", str, str)
 
     CARD_WIDTH = 232
-    CARD_HEIGHT = 378
+    CARD_HEIGHT = 444
     POSTER_WIDTH = 230
-    POSTER_HEIGHT = 258
+    POSTER_HEIGHT = 324
 
     def __init__(
         self,
@@ -979,6 +1057,7 @@ class AnimeCard(QFrame):
         self.completing_spinner.hide()
         self.completing_overlay.hide()
         self._completing = False
+        self._can_increment = item.watched_status_code > 0
 
         self.increment_button = QPushButton("+1", self.poster)
         self.increment_button.setObjectName("incrementButton")
@@ -1027,11 +1106,14 @@ class AnimeCard(QFrame):
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 0)
         meta_row.setSpacing(4)
-        episode_text = (
-            f"已完成 {max(item.ep_status, 0)} / {item.total_episodes}"
-            if item.ep_status >= 0
-            else "尚未记录进度"
-        )
+        if item.watched_status_code <= 0:
+            episode_text = "当季新番"
+        else:
+            episode_text = (
+                f"已完成 {max(item.ep_status, 0)} / {item.total_episodes}"
+                if item.ep_status >= 0
+                else "尚未记录进度"
+            )
         if item.ep_status >= 0 and item.total_episodes < 0:
             episode_text = f"已完成 {item.ep_status} / 未知"
         meta = QLabel(episode_text)
@@ -1116,6 +1198,6 @@ class AnimeCard(QFrame):
         except RuntimeError:
             return
         inside = self.rect().contains(local)
-        self.increment_button.setVisible(inside)
-        if inside:
+        self.increment_button.setVisible(self._can_increment and inside)
+        if self._can_increment and inside:
             self.increment_button.raise_()

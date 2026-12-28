@@ -137,6 +137,54 @@ QPushButton#secondaryButton:hover {
     color: #207e73;
 }
 
+QPushButton#seasonHeaderPullButton {
+    background: transparent;
+    color: #000000;
+    border: 1px solid #9eb2ad;
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-weight: 600;
+}
+
+QPushButton#seasonHeaderPullButton:hover {
+    background: transparent;
+    border-color: #2b7f76;
+    color: #000000;
+}
+
+QPushButton#seasonHeaderPullButton:pressed {
+    background: transparent;
+    border-color: #176f66;
+    color: #000000;
+}
+
+QPushButton#seasonHeaderPullButton:disabled {
+    background: transparent;
+    border-color: #c8d2ce;
+    color: #72827e;
+}
+
+QPushButton#seasonCleanupButton {
+    background: transparent;
+    color: #b44736;
+    border: 1px solid #dfb8b0;
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-weight: 600;
+}
+
+QPushButton#seasonCleanupButton:hover {
+    background: transparent;
+    border-color: #b44736;
+    color: #9f3829;
+}
+
+QPushButton#seasonCleanupButton:pressed {
+    background: transparent;
+    border-color: #8f3023;
+    color: #8f3023;
+}
+
 QPushButton#dangerButton {
     background: #ffffff;
     color: #b44736;
@@ -711,6 +759,38 @@ QComboBox#styledCombo:on {
     border-color: #2b7f76;
 }
 
+QLineEdit#seasonYearEdit,
+QComboBox#styledCombo[compact="true"] {
+    background: #ffffff;
+    border: 1px solid #d7dfda;
+    border-radius: 9px;
+    min-height: 34px;
+    max-height: 34px;
+}
+
+QLineEdit#seasonYearEdit {
+    padding: 0 8px;
+}
+
+QComboBox#styledCombo[compact="true"] {
+    padding: 0 24px 0 8px;
+}
+
+QComboBox#styledCombo[compact="true"]::drop-down {
+    width: 26px;
+}
+
+QLineEdit#seasonYearEdit:hover,
+QComboBox#styledCombo[compact="true"]:hover {
+    border-color: #a4bbb5;
+}
+
+QLineEdit#seasonYearEdit:focus,
+QComboBox#styledCombo[compact="true"]:focus,
+QComboBox#styledCombo[compact="true"]:on {
+    border-color: #2b7f76;
+}
+
 QComboBox#styledCombo::drop-down {
     width: 44px;
     border: 0;
@@ -789,6 +869,12 @@ QLabel#compactDialogMessage {
 QLabel#compactDialogHint {
     color: #6b7d78;
     font-size: 13px;
+}
+
+QLabel#dateUnitLabel {
+    color: #536864;
+    font-size: 14px;
+    font-weight: 600;
 }
 
 QLabel#ratingValue {

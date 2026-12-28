@@ -45,7 +45,47 @@ class Database:
         self._add_image_url_local_if_missing()
         self._add_base_subject_staff_if_missing()
         self._ensure_bgm_subject_id_unique_index()
+        self._migrate_legacy_season_subjects()
+        self.connection.execute("DROP TABLE IF EXISTS season_subject")
         self.connection.commit()
+
+    def _migrate_legacy_season_subjects(self) -> None:
+        rows = self.connection.execute(
+            """
+            SELECT s.id,
+                   s.air_date,
+                   s.sys_create_time
+            FROM subject s
+            JOIN watched_record w ON w.subject_id = s.id
+            WHERE w.watched_status_code = 1
+              AND w.ep_status = -1
+              AND w.vol_status = -1
+              AND w.rate = -1
+              AND w.is_private = -1
+              AND TRIM(s.base_subject_staff) NOT IN ('', '[]')
+            """
+        ).fetchall()
+        groups: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            groups.setdefault(str(row["sys_create_time"]), []).append(row)
+
+        migrated = 0
+        with self.transaction() as connection:
+            for group in groups.values():
+                if len(group) < 10:
+                    continue
+                for row in group:
+                    subject_id = int(row["id"])
+                    connection.execute(
+                        "DELETE FROM watched_record WHERE subject_id = ?",
+                        (subject_id,),
+                    )
+                    migrated += 1
+        if migrated:
+            logger.warning(
+                "已迁移旧版当季新番数据：subjects=%d",
+                migrated,
+            )
 
     def _add_bgm_subject_id_if_missing(self) -> None:
         columns = {

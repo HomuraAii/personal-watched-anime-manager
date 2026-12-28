@@ -4,6 +4,7 @@ import logging
 import re
 
 from PySide6.QtCore import (
+    Property,
     QByteArray,
     QEasingCurve,
     QEvent,
@@ -58,6 +59,7 @@ from watched_anime.ui.color_theme import (
     detail_stylesheet,
     palette_from_pixmap,
 )
+from watched_anime.ui.dialog_behavior import OutsideClickCloseMixin
 from watched_anime.ui.feedback_dialogs import (
     TagNameDialog,
     ask_confirmation,
@@ -290,7 +292,70 @@ class TagSelector(QWidget):
         self.add_new_tag(name)
 
 
-class FullImageDialog(QDialog):
+class _FadeCloseButton(QPushButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._background_alpha = 76.0
+        self._fade = QPropertyAnimation(self, b"backgroundAlpha", self)
+        self._fade.setDuration(180)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.setFixedSize(34, 34)
+        self.setIcon(icon("fa6s.xmark", "#ffffff"))
+        self.setIconSize(QSize(13, 13))
+        self.setToolTip("关闭")
+        self.setAccessibleName("关闭")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _get_background_alpha(self) -> float:
+        return self._background_alpha
+
+    def _set_background_alpha(self, value: float) -> None:
+        self._background_alpha = max(0.0, min(float(value), 255.0))
+        self.update()
+
+    backgroundAlpha = Property(
+        float,
+        _get_background_alpha,
+        _set_background_alpha,
+    )
+
+    def _animate_alpha(self, target: float) -> None:
+        self._fade.stop()
+        self._fade.setStartValue(self._background_alpha)
+        self._fade.setEndValue(target)
+        self._fade.start()
+
+    def enterEvent(self, event: object) -> None:
+        self._animate_alpha(224.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: object) -> None:
+        self._animate_alpha(76.0)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: object) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        background = QColor(0, 0, 0)
+        background.setAlpha(round(self._background_alpha))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(background)
+        painter.drawRoundedRect(
+            self.rect().adjusted(0, 0, -1, -1),
+            10,
+            10,
+        )
+        self.icon().paint(
+            painter,
+            self.rect().adjusted(9, 9, -9, -9),
+        )
+
+
+class FullImageDialog(OutsideClickCloseMixin, QDialog):
+    SHADOW_MARGIN = 18
+    PIXEL_RATIO = 2
+
     def __init__(
         self,
         loader: ImageLoader,
@@ -306,14 +371,17 @@ class FullImageDialog(QDialog):
             Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog,
         )
         del title
+        self.loader = loader
+        self._parent_window = parent
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setGeometry(_available_overlay_geometry(parent))
+        self._available_geometry = _available_overlay_geometry(parent)
         self._closing = False
         self._animating = False
         self._entered = False
         self._has_image = False
         self._finished = False
+        self._show_requested = False
         self._source_rect_global = source_rect
         self._source_pixmap = source_pixmap
         self._motion: MotionSnapshot | None = None
@@ -321,88 +389,205 @@ class FullImageDialog(QDialog):
         self._motion_animation.finished.connect(
             self._on_animation_finished
         )
+        self._motion_animation.valueChanged.connect(
+            self._sync_close_button_position
+        )
         self._animation_callback: object | None = None
+        self._source_geometry = self._window_rect_for_source(source_rect)
+        self._target_geometry = self._source_geometry
+        self.setGeometry(self._source_geometry)
 
         self.image_label = PosterLabel(
             "", self, cover=False, clickable=False
         )
         self.image_label.setObjectName("imagePopup")
+        self._outside_click_widget = self.image_label
         self.image_label.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
         )
         self.image_label.hide()
-        shadow = QGraphicsDropShadowEffect(self.image_label)
-        shadow.setBlurRadius(46)
-        shadow.setOffset(0, 16)
-        shadow.setColor(QColor(0, 0, 0, 130))
-        self.image_label.setGraphicsEffect(shadow)
+
+        self.close_button = _FadeCloseButton(self)
+        self.close_button.clicked.connect(self._close_animated)
+        self._position_close_button()
 
         if source_pixmap is not None and not source_pixmap.isNull():
             self._motion = MotionSnapshot(source_pixmap, 12, self)
-            self._motion.setGeometry(self._source_rect_local())
-            self._motion.show()
-            self._motion.raise_()
+            self._motion.setGeometry(self._inner_rect())
+            self._sync_close_button_position()
 
         loader.load(
             image_url,
-            QSize(
-                max(int(self.width() * 0.86), 240),
-                max(int(self.height() * 0.86), 240),
-            ),
+            self._decode_target_size(),
             self._set_image,
             cover=False,
         )
+        self.enable_outside_click_close()
 
-    def _source_rect_local(self) -> QRect:
-        if self._source_rect_global is not None:
-            rect = QRect(self._source_rect_global)
-            rect.translate(-self.geometry().topLeft())
-            return rect
-        if self._motion is not None and self._motion.isVisible():
-            return self._motion.geometry()
-        size = QSize(max(self.width() // 5, 100), max(self.height() // 4, 140))
-        rect = QRect(QPoint(0, 0), size)
-        rect.moveCenter(self.rect().center())
-        return rect.translated(0, 60)
+    def show(self) -> None:
+        if not self._has_image:
+            self._show_requested = True
+            return
+        super().show()
+
+    def _display_size_limit(self) -> QSize:
+        available = self._available_geometry
+        if (
+            self._parent_window is not None
+            and self._parent_window.height() > 0
+        ):
+            reference_height = self._parent_window.height()
+        else:
+            reference_height = max(available.height() - 96, 480)
+        height = min(
+            max(reference_height, 320),
+            max(available.height() - 48, 320),
+        )
+        return QSize(
+            max(available.width() - 48, 320),
+            height,
+        )
+
+    def _decode_target_size(self) -> QSize:
+        display = self._display_size_limit()
+        return QSize(
+            display.width() * self.PIXEL_RATIO,
+            display.height() * self.PIXEL_RATIO,
+        )
+
+    def _window_rect_for_image(self, image_size: QSize) -> QRect:
+        margin = self.SHADOW_MARGIN
+        width = image_size.width() + margin * 2
+        height = image_size.height() + margin * 2
+        available = self._available_geometry
+        x = available.x() + (available.width() - width) // 2
+        y = available.y() + (available.height() - height) // 2
+        return QRect(x, y, width, height)
+
+    def _window_rect_for_source(self, source_rect: QRect | None) -> QRect:
+        margin = self.SHADOW_MARGIN
+        if source_rect is not None and source_rect.isValid():
+            return QRect(
+                source_rect.topLeft() - QPoint(margin, margin),
+                source_rect.size() + QSize(margin * 2, margin * 2),
+            )
+        available = self._available_geometry
+        width = min(max(available.width() // 4, 240), 360)
+        height = min(max(available.height() // 3, 300), 480)
+        rect = QRect(0, 0, width + margin * 2, height + margin * 2)
+        rect.moveCenter(available.center())
+        return rect
+
+    def _inner_rect(self) -> QRect:
+        margin = self.SHADOW_MARGIN
+        return self.rect().adjusted(margin, margin, -margin, -margin)
+
+    def _image_rect_in_window(self, window_rect: QRect) -> QRect:
+        margin = self.SHADOW_MARGIN
+        return QRect(
+            margin,
+            margin,
+            max(window_rect.width() - margin * 2, 1),
+            max(window_rect.height() - margin * 2, 1),
+        )
+
+    def _image_rect_in_union(
+        self,
+        window_rect: QRect,
+        union_rect: QRect,
+    ) -> QRect:
+        return self._image_rect_in_window(window_rect).translated(
+            window_rect.topLeft() - union_rect.topLeft()
+        )
+
+    def _position_close_button(self) -> None:
+        self._sync_close_button_position()
+
+    def _sync_close_button_position(self, value: object = None) -> None:
+        del value
+        button = getattr(self, "close_button", None)
+        if button is None:
+            return
+        motion = getattr(self, "_motion", None)
+        image_label = getattr(self, "image_label", None)
+        if motion is not None and motion.isVisible():
+            image_rect = motion.geometry()
+        elif image_label is not None and image_label.isVisible():
+            image_rect = image_label.geometry()
+        else:
+            image_rect = self.rect().adjusted(
+                self.SHADOW_MARGIN,
+                self.SHADOW_MARGIN,
+                -self.SHADOW_MARGIN,
+                -self.SHADOW_MARGIN,
+            )
+        button.move(
+            image_rect.right() - button.width() - 8,
+            image_rect.top() + 8,
+        )
 
     def _set_image(self, pixmap: QPixmap | None) -> None:
         if pixmap is None or pixmap.isNull():
             self._close_animated()
             return
-        max_width = max(self.width() - 96, 180)
-        max_height = max(self.height() - 96, 180)
         display = pixmap.scaled(
-            QSize(max_width, max_height),
+            self._display_size_limit(),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        target = QRect(QPoint(0, 0), display.size())
-        target.moveCenter(self.rect().center())
+        self._target_geometry = self._window_rect_for_image(display.size())
+        union_rect = self._source_geometry.united(self._target_geometry)
+        self.setGeometry(union_rect)
+        target = self._image_rect_in_union(
+            self._target_geometry,
+            union_rect,
+        )
         self.image_label.set_pixmap(display)
         self.image_label.setGeometry(target)
         self.image_label.hide()
-        source_rect = self._source_rect_local()
         if self._motion is None:
             self._motion = MotionSnapshot(display, 12, self)
         else:
             self._motion.set_pixmap(display)
-        self._motion.setGeometry(source_rect)
+        self._motion.setGeometry(
+            self._image_rect_in_union(
+                self._source_geometry,
+                union_rect,
+            )
+        )
         self._motion.show()
         self._motion.raise_()
+        self._sync_close_button_position()
+        self.close_button.raise_()
         self._has_image = True
-        if self.isVisible():
+        if self._show_requested:
+            self.show()
+        elif self.isVisible():
             QTimer.singleShot(0, self._animate_in)
 
     def _animate_in(self) -> None:
         if self._entered or self._closing or not self._has_image:
             return
         self._entered = True
-        target = self.image_label.geometry()
         if self._motion is None:
             return
+        target_window = self._target_geometry
+        union_rect = self.geometry()
+        start = self._image_rect_in_union(
+            self._source_geometry,
+            union_rect,
+        )
+        target = self._image_rect_in_union(
+            target_window,
+            union_rect,
+        )
+        self._motion.setGeometry(start)
+        self._motion.show()
+        self._motion.raise_()
+        self._sync_close_button_position()
         self._run_animation(
             self._motion,
-            self._motion.geometry(),
+            start,
             target,
             320,
             QEasingCurve.Type.OutCubic,
@@ -414,7 +599,19 @@ class FullImageDialog(QDialog):
             self._motion.hide()
         self.image_label.show()
         self.image_label.raise_()
+        self._sync_close_button_position()
+        self.close_button.raise_()
         self._entered = True
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)
+        if (
+            not self._animating
+            and self._motion is not None
+            and self._motion.isVisible()
+        ):
+            self._motion.setGeometry(self._inner_rect())
+            self._sync_close_button_position()
 
     def _run_animation(
         self,
@@ -436,6 +633,7 @@ class FullImageDialog(QDialog):
         self._animating = True
         self._animation_callback = finished
         self._motion_animation.start()
+        self._sync_close_button_position()
 
     def _on_animation_finished(self) -> None:
         callback = self._animation_callback
@@ -446,12 +644,11 @@ class FullImageDialog(QDialog):
 
     def showEvent(self, event: object) -> None:
         super().showEvent(event)
+        self.close_button.show()
+        self._sync_close_button_position()
+        self.close_button.raise_()
         if self._has_image:
             QTimer.singleShot(0, self._animate_in)
-
-    def paintEvent(self, event: object) -> None:
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(7, 11, 10, 96))
 
     def _close_animated(self) -> None:
         if self._closing:
@@ -466,11 +663,15 @@ class FullImageDialog(QDialog):
 
         if self.image_label.isVisible():
             pixmap = safe_grab(self.image_label)
-            current = self.image_label.geometry()
+            current_global = self.image_label.geometry().translated(
+                self.geometry().topLeft()
+            )
             self.image_label.hide()
         elif self._motion is not None:
             pixmap = self._motion.pixmap()
-            current = self._motion.geometry()
+            current_global = self._motion.geometry().translated(
+                self.geometry().topLeft()
+            )
         else:
             self._finish_dialog()
             return
@@ -478,13 +679,22 @@ class FullImageDialog(QDialog):
             self._motion = MotionSnapshot(pixmap, 12, self)
         else:
             self._motion.set_pixmap(pixmap)
-        self._motion.setGeometry(current)
+        source_window = self._source_geometry
+        union_rect = self.geometry().united(source_window)
+        self.setGeometry(union_rect)
+        start = current_global.translated(-union_rect.topLeft())
+        target = self._image_rect_in_union(
+            source_window,
+            union_rect,
+        )
+        self._motion.setGeometry(start)
         self._motion.show()
         self._motion.raise_()
+        self._sync_close_button_position()
         self._run_animation(
             self._motion,
-            current,
-            self._source_rect_local(),
+            start,
+            target,
             250,
             QEasingCurve.Type.InCubic,
             self._finish_dialog,
@@ -524,8 +734,11 @@ class FullImageDialog(QDialog):
         event.ignore()
         self._close_animated()
 
+    def reject(self) -> None:
+        self._close_animated()
 
-class WorkEditorDialog(QDialog):
+
+class WorkEditorDialog(OutsideClickCloseMixin, QDialog):
     def __init__(
         self,
         repository: WatchedRepository,
@@ -570,6 +783,8 @@ class WorkEditorDialog(QDialog):
         overlay.setSpacing(0)
         self.shell = QFrame(self)
         self.shell.setObjectName("editorShell")
+        self._outside_click_widget = self.shell
+        self.enable_outside_click_close()
         shell_shadow = QGraphicsDropShadowEffect(self.shell)
         shell_shadow.setBlurRadius(42)
         shell_shadow.setOffset(0, 12)
@@ -687,6 +902,12 @@ class WorkEditorDialog(QDialog):
         content_layout.addWidget(section_two)
 
         self.status_combo = StyledComboBox()
+        if (
+            self._edit_mode
+            and detail is not None
+            and detail.record.watched_status_code not in WATCHED_STATUSES
+        ):
+            self.status_combo.addItem("未设置", -1)
         for code, label in WATCHED_STATUSES.items():
             self.status_combo.addItem(label, code)
         self.ep_status_spin = _unknown_spin()
@@ -1289,7 +1510,12 @@ class WorkEditorDialog(QDialog):
         self.accept()
 
 
-class DetailDialog(QDialog):
+class DetailDialog(OutsideClickCloseMixin, QDialog):
+    SHADOW_MARGIN = 18
+    POSTER_MAX_WIDTH = 360
+    POSTER_MAX_HEIGHT = 410
+    PIXEL_RATIO = 2
+
     def __init__(
         self,
         repository: WatchedRepository,
@@ -1309,6 +1535,7 @@ class DetailDialog(QDialog):
         self.repository = repository
         self.loader = loader
         self.subject_id = subject_id
+        self.data_changed = False
         self.detail: WorkDetail | None = None
         self._palette: DetailPalette = default_detail_palette()
         self._tag_labels: list[tuple[QLabel, str, int]] = []
@@ -1326,10 +1553,13 @@ class DetailDialog(QDialog):
         self._animation_callback: object | None = None
         self._poster: PosterLabel | None = None
         self.setModal(True)
-        self.setGeometry(_available_overlay_geometry(parent))
+        self._available_geometry = _available_overlay_geometry(parent)
+        self._position_window()
 
         self.card = QFrame(self)
         self.card.setObjectName("detailCard")
+        self._outside_click_widget = self.card
+        self.enable_outside_click_close()
         card_shadow = QGraphicsDropShadowEffect(self.card)
         card_shadow.setBlurRadius(54)
         card_shadow.setOffset(0, 18)
@@ -1384,12 +1614,20 @@ class DetailDialog(QDialog):
         enable_text_selection(self)
         self.card.setGeometry(self._target_card_rect())
 
+    def _position_window(self) -> None:
+        available = self._available_geometry
+        card_width = min(1080, max(available.width() - 48, 320))
+        card_height = min(830, max(available.height() - 48, 300))
+        margin = self.SHADOW_MARGIN
+        width = card_width + margin * 2
+        height = card_height + margin * 2
+        x = available.x() + (available.width() - width) // 2
+        y = available.y() + (available.height() - height) // 2
+        self.setGeometry(x, y, width, height)
+
     def _target_card_rect(self) -> QRect:
-        width = min(1080, max(self.width() - 96, 320))
-        height = min(830, max(self.height() - 72, 300))
-        rect = QRect(0, 0, width, height)
-        rect.moveCenter(self.rect().center())
-        return rect
+        margin = self.SHADOW_MARGIN
+        return self.rect().adjusted(margin, margin, -margin, -margin)
 
     def _source_card_rect(self) -> QRect:
         if self._source_rect_global is not None:
@@ -1443,10 +1681,6 @@ class DetailDialog(QDialog):
         super().resizeEvent(event)
         if not self._animating and not self._closing and self.card.isVisible():
             self.card.setGeometry(self._target_card_rect())
-
-    def paintEvent(self, event: object) -> None:
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(7, 12, 11, 112))
 
     def _run_card_animation(
         self,
@@ -1583,15 +1817,18 @@ class DetailDialog(QDialog):
 
         hero = QHBoxLayout()
         hero.setSpacing(26)
-        poster = PosterLabel(display_title, self, cover=True, clickable=True)
-        poster.setFixedSize(292, 410)
+        poster = PosterLabel(display_title, self, cover=False, clickable=True)
+        poster.setFixedSize(self._poster_size_for(QSize(91, 128)))
         poster.setToolTip("查看大图")
         poster.clicked.connect(self._show_image)
         self._poster = poster
         hero.addWidget(poster, 0, Qt.AlignmentFlag.AlignTop)
         self.loader.load(
             resolve_image_source(subject.image_url, subject.image_url_local),
-            QSize(584, 820),
+            QSize(
+                self.POSTER_MAX_WIDTH * self.PIXEL_RATIO,
+                self.POSTER_MAX_HEIGHT * self.PIXEL_RATIO,
+            ),
             lambda pixmap: self._apply_poster_image(poster, pixmap),
             cover=True,
         )
@@ -1820,6 +2057,9 @@ class DetailDialog(QDialog):
     ) -> None:
         poster.set_pixmap(pixmap)
         if pixmap is not None and not pixmap.isNull():
+            poster.setFixedSize(
+                self._poster_size_for(QSize(pixmap.width(), pixmap.height()))
+            )
             self._apply_detail_theme(palette_from_pixmap(pixmap))
             if (
                 not self._closing
@@ -1828,6 +2068,23 @@ class DetailDialog(QDialog):
                 and not self.card.isVisible()
             ):
                 self._motion.set_pixmap(safe_grab(self.card))
+
+    @classmethod
+    def _poster_size_for(cls, source_size: QSize) -> QSize:
+        if source_size.width() <= 0 or source_size.height() <= 0:
+            return QSize(
+                round(cls.POSTER_MAX_HEIGHT * 91 / 128),
+                cls.POSTER_MAX_HEIGHT,
+            )
+        source_ratio = source_size.width() / source_size.height()
+        max_ratio = cls.POSTER_MAX_WIDTH / cls.POSTER_MAX_HEIGHT
+        if source_ratio >= max_ratio:
+            width = cls.POSTER_MAX_WIDTH
+            height = max(round(width / source_ratio), 1)
+        else:
+            height = cls.POSTER_MAX_HEIGHT
+            width = max(round(height * source_ratio), 1)
+        return QSize(width, height)
 
     def _apply_detail_theme(self, palette: DetailPalette) -> None:
         self._palette = palette
@@ -1880,6 +2137,7 @@ class DetailDialog(QDialog):
                 logger.exception("编辑作品失败：subject_id=%s", self.subject_id)
                 show_message(self, "保存失败", str(error), "error")
                 return
+            self.data_changed = True
             self.accept()
 
     def _delete(self) -> None:
@@ -1896,4 +2154,5 @@ class DetailDialog(QDialog):
         if not confirmed:
             return
         self.repository.delete_work(self.subject_id)
+        self.data_changed = True
         self.accept()

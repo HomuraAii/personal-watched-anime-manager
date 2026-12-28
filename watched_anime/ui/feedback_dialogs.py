@@ -1,7 +1,16 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import (
+    QDate,
+    QEvent,
+    QPoint,
+    QRegularExpression,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -16,11 +25,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from watched_anime.ui.dialog_behavior import OutsideClickCloseMixin
 from watched_anime.ui.icons import icon
-from watched_anime.ui.widgets import enable_text_selection
+from watched_anime.ui.widgets import StyledComboBox, enable_text_selection
 
 
-class _CompactDialog(QDialog):
+class _CompactDialog(OutsideClickCloseMixin, QDialog):
     def __init__(
         self,
         parent: QWidget | None,
@@ -42,6 +52,7 @@ class _CompactDialog(QDialog):
 
         self.card = QFrame()
         self.card.setObjectName("compactDialogCard")
+        self._outside_click_widget = self.card
         shadow = QGraphicsDropShadowEffect(self.card)
         shadow.setBlurRadius(38)
         shadow.setOffset(0, 12)
@@ -82,6 +93,7 @@ class _CompactDialog(QDialog):
         self._drag_sources = {header_host, self.title_label}
         header_host.installEventFilter(self)
         self.title_label.installEventFilter(self)
+        self.enable_outside_click_close()
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if (
@@ -240,6 +252,191 @@ class TagNameDialog(_CompactDialog):
         dialog = cls(parent, title, label)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         return dialog.name_edit.text().strip(), accepted
+
+
+class SeasonMonthDialog(_CompactDialog):
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        initial_year: int | None = None,
+        initial_month: int | None = None,
+    ) -> None:
+        super().__init__(
+            parent,
+            "选择新番月份",
+            "fa6s.calendar-days",
+            "#24766d",
+            width=410,
+        )
+        today = QDate.currentDate()
+        year = initial_year if initial_year is not None else today.year()
+        month = initial_month if initial_month is not None else today.month()
+
+        hint = QLabel("同步月份")
+        hint.setObjectName("compactDialogHint")
+        self.body_layout.addWidget(hint)
+
+        selector = QHBoxLayout()
+        selector.setSpacing(8)
+        default_year = year if 1000 <= year <= 9999 else today.year()
+        self.year_edit = QLineEdit(str(default_year))
+        self.year_edit.setObjectName("seasonYearEdit")
+        self.year_edit.setValidator(
+            QRegularExpressionValidator(
+                QRegularExpression(r"[0-9]{0,4}"),
+                self.year_edit,
+            )
+        )
+        self.year_edit.setFixedWidth(80)
+        self.year_edit.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        selector.addWidget(self.year_edit)
+
+        year_unit = QLabel("年")
+        year_unit.setObjectName("dateUnitLabel")
+        selector.addWidget(year_unit)
+
+        self.month_combo = StyledComboBox()
+        for value in range(1, 13):
+            self.month_combo.addItem(f"{value:02d}", value)
+        month_index = self.month_combo.findData(
+            month if 1 <= month <= 12 else today.month()
+        )
+        self.month_combo.setCurrentIndex(max(month_index, 0))
+        self.month_combo.setProperty("compact", True)
+        self.month_combo.setFixedWidth(80)
+        selector.addWidget(self.month_combo)
+
+        month_unit = QLabel("月")
+        month_unit.setObjectName("dateUnitLabel")
+        selector.addWidget(month_unit)
+        selector.addStretch()
+        self.body_layout.addLayout(selector)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        cancel_button = QPushButton("取消")
+        cancel_button.setObjectName("secondaryButton")
+        cancel_button.setIcon(icon("fa6s.xmark", "#52645f"))
+        cancel_button.clicked.connect(self.reject)
+        confirm_button = QPushButton("确认")
+        confirm_button.setObjectName("primaryButton")
+        confirm_button.setIcon(icon("fa6s.check", "#ffffff"))
+        confirm_button.clicked.connect(self._accept_selection)
+        footer.addWidget(cancel_button)
+        footer.addWidget(confirm_button)
+        self.body_layout.addLayout(footer)
+        self.finish_layout()
+
+    @property
+    def selected_year(self) -> int:
+        return int(self.year_edit.text())
+
+    @property
+    def selected_month(self) -> int:
+        return int(self.month_combo.currentData())
+
+    def _accept_selection(self) -> None:
+        text = self.year_edit.text().strip()
+        if (
+            len(text) != 4
+            or not text.isascii()
+            or not text.isdigit()
+            or int(text) < 1000
+        ):
+            show_message(
+                self,
+                "年份不正确",
+                "请输入 4 位数字年份。",
+                "warning",
+            )
+            self.year_edit.setFocus()
+            self.year_edit.selectAll()
+            return
+        self.accept()
+
+
+class UnmarkedCleanupDialog(_CompactDialog):
+    def __init__(self, parent: QWidget | None) -> None:
+        super().__init__(
+            parent,
+            "清理未标记作品",
+            "fa6s.trash-can",
+            "#b44736",
+            width=430,
+        )
+        self._months = 3
+
+        hint = QLabel("清理多少个月前及以上的未标记作品")
+        hint.setObjectName("compactDialogHint")
+        hint.setWordWrap(True)
+        self.body_layout.addWidget(hint)
+
+        condition_row = QHBoxLayout()
+        condition_row.setSpacing(8)
+        self.months_edit = QLineEdit()
+        self.months_edit.setPlaceholderText("默认 3")
+        self.months_edit.setValidator(
+            QRegularExpressionValidator(
+                QRegularExpression(r"[0-9]{0,4}"),
+                self.months_edit,
+            )
+        )
+        self.months_edit.setFixedWidth(90)
+        condition_row.addWidget(self.months_edit)
+        unit = QLabel("个月")
+        unit.setObjectName("dateUnitLabel")
+        condition_row.addWidget(unit)
+        condition_row.addStretch()
+        self.body_layout.addLayout(condition_row)
+
+        note = QLabel(
+            "不填时默认清理 3 个月前及以上的未标记作品，"
+            "作品及标签、staff 等关联数据会一并删除。"
+        )
+        note.setObjectName("compactDialogHint")
+        note.setWordWrap(True)
+        self.body_layout.addWidget(note)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        cancel_button = QPushButton("取消")
+        cancel_button.setObjectName("secondaryButton")
+        cancel_button.setIcon(icon("fa6s.xmark", "#52645f"))
+        cancel_button.clicked.connect(self.reject)
+        confirm_button = QPushButton("删除")
+        confirm_button.setObjectName("dangerButton")
+        confirm_button.setIcon(icon("fa6s.trash-can", "#b44736"))
+        confirm_button.clicked.connect(self._accept_selection)
+        footer.addWidget(cancel_button)
+        footer.addWidget(confirm_button)
+        self.body_layout.addLayout(footer)
+        self.finish_layout()
+
+    @property
+    def months(self) -> int:
+        return self._months
+
+    def _accept_selection(self) -> None:
+        text = self.months_edit.text().strip()
+        if not text:
+            self._months = 3
+            self.accept()
+            return
+        if not text.isascii() or not text.isdigit() or int(text) < 1:
+            show_message(
+                self,
+                "条件不正确",
+                "清理月数需要为正整数，不填时默认 3 个月。",
+                "warning",
+            )
+            self.months_edit.setFocus()
+            self.months_edit.selectAll()
+            return
+        self._months = int(text)
+        self.accept()
 
 
 class StarRating(QWidget):

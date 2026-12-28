@@ -44,6 +44,10 @@ from watched_anime.bgm_episode_sync import (
     BgmEpisodeClient,
     EpisodeSyncResult,
 )
+from watched_anime.bgm_season import (
+    BgmSeasonClient,
+    BgmSeasonImporter,
+)
 from watched_anime.constants import WATCHED_STATUSES
 from watched_anime.models import BgmSyncCandidate, WorkListItem
 from watched_anime.repository import WatchedRepository, WorkInput
@@ -53,7 +57,12 @@ from watched_anime.ui.dialogs import (
     WorkEditorDialog,
 )
 from watched_anime.ui.icons import icon
-from watched_anime.ui.feedback_dialogs import WatchedResultDialog, show_message
+from watched_anime.ui.feedback_dialogs import (
+    SeasonMonthDialog,
+    UnmarkedCleanupDialog,
+    WatchedResultDialog,
+    show_message,
+)
 from watched_anime.ui.image_loader import ImageLoader
 from watched_anime.ui.image_localizer import ImageLocalizer
 from watched_anime.ui.theme import refresh_style
@@ -234,7 +243,34 @@ class _BgmCollectionImportWorker(QObject):
             self.succeeded.emit(collections)
 
 
+class _BgmSeasonFetchWorker(QObject):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, year: int, month: int) -> None:
+        super().__init__()
+        self._year = year
+        self._month = month
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            records = BgmSeasonClient().fetch_month(
+                self._year,
+                self._month,
+            )
+        except BgmApiError as error:
+            self.failed.emit(str(error))
+        except Exception:
+            logger.exception("拉取 BGM 当季新番时发生异常")
+            self.failed.emit("拉取当季新番失败，请查看日志文件")
+        else:
+            self.succeeded.emit(records)
+
+
 class MainWindow(QMainWindow):
+    MAX_SEASON_PAGE_SIZE = 30
+
     NAV_ICONS = {
         1: "fa6s.heart",
         3: "fa6s.play",
@@ -264,6 +300,12 @@ class MainWindow(QMainWindow):
         self._completing_subject_ids: set[int] = set()
         self._bgm_import_thread: QThread | None = None
         self._bgm_import_worker: _BgmCollectionImportWorker | None = None
+        self._bgm_season_thread: QThread | None = None
+        self._bgm_season_worker: _BgmSeasonFetchWorker | None = None
+        self._pending_season_year = 0
+        self._pending_season_month = 0
+        self._season_page = 1
+        self._season_total_pages = 1
         self._bgm_add_thread: QThread | None = None
         self._bgm_add_worker: _BgmAddWorkWorker | None = None
         self._pending_add_data: WorkInput | None = None
@@ -277,13 +319,17 @@ class MainWindow(QMainWindow):
         )
         self._watched_result_drafts: dict[int, tuple[int, str]] = {}
         self.current_status_code = int(settings.value("last_status", 1))
-        if self.current_status_code not in WATCHED_STATUSES:
+        if (
+            self.current_status_code <= 0
+            or self.current_status_code not in WATCHED_STATUSES
+        ):
             self.current_status_code = 1
         self.current_page = 1
         self.total_items = 0
         self.total_pages = 1
         self._pending_scroll_value = 0
         self.nav_buttons: dict[int, QPushButton] = {}
+        self._season_mode = False
 
         self.setWindowTitle("追番簿")
         self.setMinimumSize(980, 680)
@@ -302,6 +348,8 @@ class MainWindow(QMainWindow):
         shell.addWidget(self._build_content(), 1)
 
         self._restore_page_size()
+        self._restore_season_page_size()
+        self._restore_season_sort_order()
         self._apply_sort_order("desc")
         self.reload_data()
         enable_text_selection(self)
@@ -338,6 +386,8 @@ class MainWindow(QMainWindow):
         layout.addSpacing(24)
 
         for code, label in WATCHED_STATUSES.items():
+            if code <= 0:
+                continue
             button = QPushButton(label)
             button.setProperty("nav", True)
             button.setProperty("active", code == self.current_status_code)
@@ -350,6 +400,17 @@ class MainWindow(QMainWindow):
             )
             self.nav_buttons[code] = button
             layout.addWidget(button)
+
+        layout.addSpacing(8)
+        self.season_button = QPushButton("当季新番")
+        self.season_button.setProperty("nav", True)
+        self.season_button.setProperty("active", False)
+        self.season_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.season_button.setIcon(icon("fa6s.calendar-days", "#bfd0cc"))
+        self.season_button.setIconSize(QSize(17, 17))
+        self.season_button.setMinimumHeight(44)
+        self.season_button.clicked.connect(self._switch_to_season)
+        layout.addWidget(self.season_button)
 
         layout.addStretch()
         account_header = QHBoxLayout()
@@ -413,6 +474,8 @@ class MainWindow(QMainWindow):
         self.online_scope_button.setMenu(scope_menu)
         self.online_status_actions: dict[int, QAction] = {}
         for code, label in WATCHED_STATUSES.items():
+            if code <= 0:
+                continue
             action = QAction(label, scope_menu)
             action.setCheckable(True)
             action.setChecked(True)
@@ -451,6 +514,7 @@ class MainWindow(QMainWindow):
         return sidebar
 
     def _build_content(self) -> QWidget:
+        self.content_stack = QStackedWidget()
         surface = QWidget()
         layout = QVBoxLayout(surface)
         layout.setContentsMargins(28, 24, 28, 22)
@@ -487,7 +551,7 @@ class MainWindow(QMainWindow):
         self.sort_combo.addItem(
             icon("fa6s.arrow-up-wide-short", "#52645f"), "正序", "asc"
         )
-        self.sort_combo.setFixedWidth(116)
+        self.sort_combo.setFixedWidth(160)
         self.sort_combo.currentIndexChanged.connect(self._sort_changed)
         header.addWidget(self.sort_combo)
         layout.addLayout(header)
@@ -500,7 +564,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.local_only_banner)
 
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(14)
+        toolbar.setSpacing(8)
         self.page_subtitle = QLabel()
         self.page_subtitle.setObjectName("pageSubtitle")
         toolbar.addWidget(self.page_subtitle)
@@ -522,7 +586,7 @@ class MainWindow(QMainWindow):
         self.page_size_combo = StyledComboBox()
         for value in (6, 12, 18, 24, 30, 48):
             self.page_size_combo.addItem(f"{value} 条", value)
-        self.page_size_combo.setFixedWidth(96)
+        self.page_size_combo.setFixedWidth(136)
         self.page_size_combo.currentIndexChanged.connect(self._page_size_changed)
         toolbar.addWidget(self.page_size_combo)
 
@@ -591,7 +655,186 @@ class MainWindow(QMainWindow):
         empty_layout.addStretch()
         self.stack.addWidget(empty)
         layout.addWidget(self.stack, 1)
-        return surface
+        self.content_stack.addWidget(surface)
+        self.content_stack.addWidget(self._build_season_page())
+        return self.content_stack
+
+    def _build_season_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(28, 24, 28, 22)
+        layout.setSpacing(18)
+
+        self.season_header = QWidget()
+        header = QHBoxLayout(self.season_header)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(14)
+        title = QLabel("当季新番")
+        title.setObjectName("pageTitle")
+        header.addWidget(title)
+        header.addStretch()
+        self.season_search_edit = QLineEdit()
+        self.season_search_edit.setPlaceholderText("搜索原名或译名")
+        self.season_search_edit.setClearButtonEnabled(True)
+        self.season_search_edit.addAction(
+            icon("fa6s.magnifying-glass", "#81918d"),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.season_search_edit.setFixedWidth(250)
+        self.season_search_edit.textChanged.connect(
+            self._season_search_changed
+        )
+        header.addWidget(self.season_search_edit)
+        sort_label = QLabel("排序")
+        sort_label.setObjectName("surfaceLabel")
+        header.addWidget(sort_label)
+        self.season_sort_combo = StyledComboBox()
+        self.season_sort_combo.addItem(
+            icon("fa6s.arrow-down-wide-short", "#52645f"),
+            "倒序",
+            "desc",
+        )
+        self.season_sort_combo.addItem(
+            icon("fa6s.arrow-up-wide-short", "#52645f"),
+            "正序",
+            "asc",
+        )
+        self.season_sort_combo.setFixedWidth(160)
+        self.season_sort_combo.currentIndexChanged.connect(
+            self._season_sort_changed
+        )
+        header.addWidget(self.season_sort_combo)
+        self.season_header.setVisible(False)
+        layout.addWidget(self.season_header)
+
+        self.season_toolbar = QWidget()
+        toolbar = QHBoxLayout(self.season_toolbar)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(8)
+        self.season_subtitle = QLabel()
+        self.season_subtitle.setObjectName("pageSubtitle")
+        toolbar.addWidget(self.season_subtitle)
+
+        self.season_cleanup_button = QPushButton("清理未标记作品")
+        self.season_cleanup_button.setObjectName("seasonCleanupButton")
+        self.season_cleanup_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.season_cleanup_button.setIcon(
+            icon("fa6s.trash-can", "#b44736")
+        )
+        self.season_cleanup_button.setIconSize(QSize(13, 13))
+        self.season_cleanup_button.clicked.connect(
+            self._clean_unmarked_subjects
+        )
+        toolbar.addWidget(self.season_cleanup_button)
+
+        self.season_header_pull_button = QPushButton(
+            "从bgm拉取当月新番"
+        )
+        self.season_header_pull_button.setObjectName(
+            "seasonHeaderPullButton"
+        )
+        self.season_header_pull_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.season_header_pull_button.setIcon(
+            icon("fa6s.cloud-arrow-down", "#000000")
+        )
+        self.season_header_pull_button.setIconSize(QSize(14, 14))
+        self.season_header_pull_button.clicked.connect(
+            self._pull_season_anime
+        )
+        toolbar.addWidget(self.season_header_pull_button)
+        toolbar.addStretch()
+        page_size_label = QLabel("每页")
+        page_size_label.setObjectName("surfaceLabel")
+        toolbar.addWidget(page_size_label)
+        self.season_page_size_combo = StyledComboBox()
+        for value in (6, 12, 18, 24, 30):
+            self.season_page_size_combo.addItem(f"{value} 条", value)
+        self.season_page_size_combo.setFixedWidth(136)
+        self.season_page_size_combo.currentIndexChanged.connect(
+            self._season_page_size_changed
+        )
+        toolbar.addWidget(self.season_page_size_combo)
+
+        self.season_previous_button = QPushButton()
+        self.season_previous_button.setObjectName("iconButton")
+        self.season_previous_button.setToolTip("上一页")
+        self.season_previous_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.season_previous_button.setIcon(
+            icon("fa6s.chevron-left", "#52645f")
+        )
+        self.season_previous_button.setIconSize(QSize(13, 13))
+        self.season_previous_button.setFixedSize(36, 34)
+        self.season_previous_button.clicked.connect(
+            self._season_previous_page
+        )
+        toolbar.addWidget(self.season_previous_button)
+
+        self.season_page_label = QLabel("1 / 1")
+        self.season_page_label.setAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
+        self.season_page_label.setMinimumWidth(54)
+        toolbar.addWidget(self.season_page_label)
+
+        self.season_next_button = QPushButton()
+        self.season_next_button.setObjectName("iconButton")
+        self.season_next_button.setToolTip("下一页")
+        self.season_next_button.setCursor(
+            Qt.CursorShape.PointingHandCursor
+        )
+        self.season_next_button.setIcon(
+            icon("fa6s.chevron-right", "#52645f")
+        )
+        self.season_next_button.setIconSize(QSize(13, 13))
+        self.season_next_button.setFixedSize(36, 34)
+        self.season_next_button.clicked.connect(self._season_next_page)
+        toolbar.addWidget(self.season_next_button)
+        self.season_toolbar.setVisible(False)
+        layout.addWidget(self.season_toolbar)
+
+        self.season_stack = QStackedWidget()
+        empty = QWidget()
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.setContentsMargins(30, 80, 30, 80)
+        empty_layout.setSpacing(0)
+        empty_layout.addStretch()
+        self.season_pull_button = QPushButton("从bgm拉取当季新番")
+        self.season_pull_button.setObjectName("primaryButton")
+        self.season_pull_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.season_pull_button.setIcon(
+            icon("fa6s.cloud-arrow-down", "#ffffff")
+        )
+        self.season_pull_button.setIconSize(QSize(14, 14))
+        self.season_pull_button.setMinimumHeight(42)
+        self.season_pull_button.clicked.connect(self._pull_season_anime)
+        empty_layout.addWidget(
+            self.season_pull_button,
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
+        empty_layout.addStretch()
+        self.season_stack.addWidget(empty)
+
+        self.season_scroll = QScrollArea()
+        self.season_scroll.setWidgetResizable(True)
+        self.season_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.season_grid_host = FlowCanvas(
+            horizontal_spacing=18,
+            vertical_spacing=18,
+        )
+        self.season_grid_layout = self.season_grid_host.flow_layout
+        self.season_scroll.setWidget(self.season_grid_host)
+        self.season_stack.addWidget(self.season_scroll)
+        layout.addWidget(self.season_stack, 1)
+        return page
 
     def _restore_page_size(self) -> None:
         saved = int(self.settings.value("page_size", 12))
@@ -601,6 +844,27 @@ class MainWindow(QMainWindow):
         self.page_size_combo.blockSignals(True)
         self.page_size_combo.setCurrentIndex(index)
         self.page_size_combo.blockSignals(False)
+
+    def _restore_season_page_size(self) -> None:
+        try:
+            saved = int(self.settings.value("season_page_size", 12))
+        except (TypeError, ValueError):
+            saved = 12
+        index = self.season_page_size_combo.findData(saved)
+        if index < 0:
+            index = self.season_page_size_combo.findData(12)
+        self.season_page_size_combo.blockSignals(True)
+        self.season_page_size_combo.setCurrentIndex(index)
+        self.season_page_size_combo.blockSignals(False)
+
+    def _restore_season_sort_order(self) -> None:
+        saved = str(self.settings.value("season_sort_order", "desc"))
+        index = self.season_sort_combo.findData(saved)
+        if index < 0:
+            index = self.season_sort_combo.findData("desc")
+        self.season_sort_combo.blockSignals(True)
+        self.season_sort_combo.setCurrentIndex(index)
+        self.season_sort_combo.blockSignals(False)
 
     def _apply_sort_order(self, order: str) -> None:
         index = self.sort_combo.findData(order)
@@ -618,13 +882,61 @@ class MainWindow(QMainWindow):
     def sort_order(self) -> str:
         return str(self.sort_combo.currentData())
 
+    @property
+    def season_page_size(self) -> int:
+        return min(
+            int(self.season_page_size_combo.currentData()),
+            self.MAX_SEASON_PAGE_SIZE,
+        )
+
+    @property
+    def season_sort_order(self) -> str:
+        return str(self.season_sort_combo.currentData())
+
     def _switch_status(self, status_code: int) -> None:
-        if status_code == self.current_status_code:
+        if not self._season_mode and status_code == self.current_status_code:
             return
+        self._season_mode = False
         self.current_status_code = status_code
+        self.content_stack.setCurrentIndex(0)
         self.current_page = 1
         self.settings.setValue("last_status", status_code)
         self.reload_data()
+
+    def _switch_to_season(self) -> None:
+        if self._season_mode:
+            return
+        self._season_mode = True
+        self.reload_season_data()
+        self._refresh_navigation()
+        self.content_stack.setCurrentIndex(1)
+
+    def _season_previous_page(self) -> None:
+        if self._season_page > 1:
+            self._season_page -= 1
+            self.reload_season_data()
+
+    def _season_next_page(self) -> None:
+        if self._season_page < self._season_total_pages:
+            self._season_page += 1
+            self.reload_season_data()
+
+    def _season_page_size_changed(self) -> None:
+        self._season_page = 1
+        self.settings.setValue("season_page_size", self.season_page_size)
+        self.reload_season_data()
+
+    def _season_search_changed(self) -> None:
+        self._season_page = 1
+        self.reload_season_data()
+
+    def _season_sort_changed(self) -> None:
+        self._season_page = 1
+        self.settings.setValue(
+            "season_sort_order",
+            self.season_sort_order,
+        )
+        self.reload_season_data()
 
     def _page_size_changed(self) -> None:
         self.current_page = 1
@@ -652,16 +964,30 @@ class MainWindow(QMainWindow):
     def _refresh_navigation(self) -> None:
         counts = self.repository.status_counts()
         for code, label in WATCHED_STATUSES.items():
+            if code <= 0:
+                continue
             button = self.nav_buttons[code]
+            is_active = (
+                not self._season_mode
+                and code == self.current_status_code
+            )
             button.setText(f"{label}    {counts.get(code, 0)}")
-            button.setProperty("active", code == self.current_status_code)
+            button.setProperty("active", is_active)
             button.setIcon(
                 icon(
                     self.NAV_ICONS[code],
-                    "#ffffff" if code == self.current_status_code else "#bfd0cc",
+                    "#ffffff" if is_active else "#bfd0cc",
                 )
             )
             refresh_style(button)
+        self.season_button.setProperty("active", self._season_mode)
+        self.season_button.setIcon(
+            icon(
+                "fa6s.calendar-days",
+                "#ffffff" if self._season_mode else "#bfd0cc",
+            )
+        )
+        refresh_style(self.season_button)
 
     def _clear_cards(self) -> None:
         while self.grid_layout.count():
@@ -671,6 +997,73 @@ class MainWindow(QMainWindow):
                 widget.hide()
                 widget.setParent(None)
                 widget.deleteLater()
+
+    def _clear_season_cards(self) -> None:
+        while self.season_grid_layout.count():
+            item = self.season_grid_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def reload_season_data(self) -> None:
+        search = self.season_search_edit.text().strip()
+        items, total = self.repository.list_season_subjects(
+            self._season_page,
+            self.season_page_size,
+            search=search,
+            sort_order=self.season_sort_order,
+        )
+        has_any = self.repository.count_season_subjects() > 0
+        self._season_total_pages = max(
+            1,
+            math.ceil(total / self.season_page_size),
+        )
+        if self._season_page > self._season_total_pages:
+            self._season_page = self._season_total_pages
+            items, total = self.repository.list_season_subjects(
+                self._season_page,
+                self.season_page_size,
+                search=search,
+                sort_order=self.season_sort_order,
+            )
+        self.season_header.setVisible(has_any)
+        self.season_toolbar.setVisible(has_any)
+        self.season_subtitle.setText(f"共 {total} 部作品")
+        self.season_page_label.setText(
+            f"{self._season_page} / {self._season_total_pages}"
+        )
+        self.season_previous_button.setEnabled(self._season_page > 1)
+        self.season_next_button.setEnabled(
+            self._season_page < self._season_total_pages
+        )
+        self._clear_season_cards()
+        for item in items:
+            card = AnimeCard(
+                item,
+                self.image_loader,
+                self.season_grid_host,
+            )
+            card.detail_requested.connect(self._open_detail)
+            card.image_requested.connect(self._open_image)
+            self.season_grid_layout.addWidget(card)
+        if has_any and not items:
+            empty_label = QLabel("没有找到匹配的作品")
+            empty_label.setObjectName("emptyTitle")
+            self.season_grid_layout.addWidget(empty_label)
+        self.season_stack.setCurrentIndex(1 if has_any else 0)
+        self.season_grid_layout.activate()
+        self.season_grid_host.update_content_height(
+            self.season_scroll.viewport().width()
+        )
+        QTimer.singleShot(0, self._refresh_season_grid_height)
+
+    def _refresh_season_grid_height(self) -> None:
+        self.season_grid_layout.activate()
+        self.season_grid_host.update_content_height(
+            self.season_scroll.viewport().width()
+        )
 
     def reload_data(self, *, preserve_scroll: bool = False) -> None:
         scroll_value = (
@@ -859,7 +1252,13 @@ class MainWindow(QMainWindow):
             source_pixmap=source_pixmap,
         )
         dialog.exec()
-        self.reload_data(preserve_scroll=True)
+        if not dialog.data_changed:
+            return
+        if self._season_mode:
+            self.reload_season_data()
+            self._refresh_navigation()
+        else:
+            self.reload_data(preserve_scroll=True)
 
     def _open_image(
         self, subject_id: int, image_url: str, title: str
@@ -879,18 +1278,19 @@ class MainWindow(QMainWindow):
     def _motion_source(
         self, subject_id: int, *, poster_only: bool = False
     ) -> tuple[QRect | None, object | None]:
-        for card in self.grid_host.findChildren(AnimeCard):
-            if card.item.subject_id != subject_id:
-                continue
-            widget = card.poster if poster_only else card
-            increment_was_visible = card.increment_button.isVisible()
-            if not poster_only:
-                card.increment_button.hide()
-            pixmap = safe_grab(widget)
-            if not poster_only and increment_was_visible:
-                card.increment_button.show()
-            origin = widget.mapToGlobal(QPoint(0, 0))
-            return QRect(origin, widget.size()), pixmap
+        for host in (self.grid_host, self.season_grid_host):
+            for card in host.findChildren(AnimeCard):
+                if card.item.subject_id != subject_id:
+                    continue
+                widget = card.poster if poster_only else card
+                increment_was_visible = card.increment_button.isVisible()
+                if not poster_only:
+                    card.increment_button.hide()
+                pixmap = safe_grab(widget)
+                if not poster_only and increment_was_visible:
+                    card.increment_button.show()
+                origin = widget.mapToGlobal(QPoint(0, 0))
+                return QRect(origin, widget.size()), pixmap
         return None, None
 
     def _add_work(self) -> None:
@@ -1072,7 +1472,8 @@ class MainWindow(QMainWindow):
 
     def _update_online_scope(self) -> None:
         selected = self._selected_online_status_codes()
-        if len(selected) == len(WATCHED_STATUSES):
+        status_count = sum(1 for code in WATCHED_STATUSES if code > 0)
+        if len(selected) == status_count:
             text = "同步状态：全部"
         elif not selected:
             text = "同步状态：未选择"
@@ -1166,6 +1567,122 @@ class MainWindow(QMainWindow):
         self._update_online_scope()
         self.online_import_button.setText("从 BGM 在线同步")
         self.import_button.setEnabled(True)
+
+    def _clean_unmarked_subjects(self) -> None:
+        if self._bgm_operation_running():
+            show_message(
+                self,
+                "正在同步",
+                "请等待当前 BGM 操作完成后再试。",
+                "info",
+            )
+            return
+        dialog = UnmarkedCleanupDialog(self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        months = dialog.months
+        try:
+            deleted = self.repository.delete_unmarked_subjects(months)
+        except Exception as error:
+            logger.exception("清理未标记作品失败：months=%d", months)
+            show_message(self, "清理失败", str(error), "error")
+            return
+
+        self._season_page = 1
+        self.reload_season_data()
+        self._refresh_navigation()
+        show_message(
+            self,
+            "清理完成",
+            f"清理条件：{months} 个月前及以上\n"
+            f"已删除作品：{deleted} 部",
+            "info",
+        )
+
+    def _pull_season_anime(self) -> None:
+        if self._bgm_operation_running():
+            show_message(
+                self,
+                "正在同步",
+                "请等待当前 BGM 操作完成后再试。",
+                "info",
+            )
+            return
+
+        dialog = SeasonMonthDialog(self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+
+        year = dialog.selected_year
+        month = dialog.selected_month
+        self._pending_season_year = year
+        self._pending_season_month = month
+
+        logger.info(
+            "开始拉取 BGM 当季新番：year=%d, month=%d",
+            year,
+            month,
+        )
+        self.season_pull_button.setEnabled(False)
+        self.season_pull_button.setText("正在拉取当季新番...")
+        self.season_header_pull_button.setEnabled(False)
+        self.season_header_pull_button.setText("正在拉取当月新番...")
+        thread = QThread(self)
+        worker = _BgmSeasonFetchWorker(year, month)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._season_fetch_succeeded)
+        worker.failed.connect(self._season_fetch_failed)
+        worker.succeeded.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        worker.succeeded.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
+        thread.finished.connect(self._season_fetch_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._bgm_season_thread = thread
+        self._bgm_season_worker = worker
+        thread.start()
+
+    @Slot(object)
+    def _season_fetch_succeeded(self, records: object) -> None:
+        year = self._pending_season_year
+        month = self._pending_season_month
+        try:
+            result = BgmSeasonImporter(self.repository).import_subjects(
+                records
+            )
+        except Exception as error:
+            logger.exception("当季新番写入本地数据库失败")
+            show_message(self, "同步失败", str(error), "error")
+            return
+
+        self._season_page = 1
+        self.reload_season_data()
+        self._refresh_navigation()
+        details = (
+            f"同步月份：{year:04d}-{month:02d}\n"
+            f"接口读取：{result.fetched} 部\n"
+            f"新增当季作品：{result.inserted} 部\n"
+            f"已存在跳过：{result.skipped} 部\n"
+            f"忽略无效：{result.invalid} 条"
+        )
+        kind = "warning" if result.invalid else "info"
+        show_message(self, "当季新番同步完成", details, kind)
+
+    @Slot(str)
+    def _season_fetch_failed(self, message: str) -> None:
+        show_message(self, "当季新番同步失败", message, "error")
+
+    @Slot()
+    def _season_fetch_thread_finished(self) -> None:
+        self._bgm_season_thread = None
+        self._bgm_season_worker = None
+        self._pending_season_year = 0
+        self._pending_season_month = 0
+        self.season_pull_button.setEnabled(True)
+        self.season_pull_button.setText("从bgm拉取当季新番")
+        self.season_header_pull_button.setEnabled(True)
+        self.season_header_pull_button.setText("从bgm拉取当月新番")
 
     def _start_bgm_sync(self) -> None:
         if self._bgm_operation_running():
@@ -1364,6 +1881,7 @@ class MainWindow(QMainWindow):
                 self._bgm_sync_thread,
                 self._bgm_watched_thread,
                 self._bgm_import_thread,
+                self._bgm_season_thread,
                 self._bgm_add_thread,
             )
         )
