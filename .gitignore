@@ -14,6 +14,7 @@ htmlcov/
 
 # Local application data: SQLite databases, logs, and image caches
 data/
+/img/
 
 # Build outputs
 build/

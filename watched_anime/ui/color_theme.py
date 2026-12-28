@@ -199,6 +199,10 @@ def detail_stylesheet(palette: DetailPalette) -> str:
             font-size: 13px;
             font-weight: 600;
         }}
+        QLabel#staffInfoLabel {{
+            color: {palette.text.name()};
+            font-size: 13px;
+        }}
         QPushButton#secondaryButton {{
             color: {palette.text.name()};
             background: rgba(255, 255, 255, 185);

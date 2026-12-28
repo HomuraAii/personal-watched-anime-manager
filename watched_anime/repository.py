@@ -44,6 +44,7 @@ class WorkInput:
     staff: list[tuple[str, str]]
     cast: list[tuple[str, str]]
     bgm_subject_id: int | None = None
+    base_subject_staff: str = "[]"
 
 
 class WatchedRepository:
@@ -105,6 +106,7 @@ class WatchedRepository:
                    s.name,
                    s.name_cn,
                    s.image_url,
+                   s.image_url_local,
                    s.total_episodes,
                    w.ep_status,
                    w.watched_status_code
@@ -143,11 +145,29 @@ class WatchedRepository:
             (subject_id,),
         ).fetchall()
         staff_rows = self.db.connection.execute(
-            "SELECT * FROM subject_staff WHERE subject_id = ? ORDER BY id",
+            """
+            SELECT ss.id,
+                   ss.staff_id,
+                   s.name,
+                   ss.role
+            FROM subject_staff ss
+            JOIN staff s ON s.id = ss.staff_id
+            WHERE ss.subject_id = ?
+            ORDER BY ss.id
+            """,
             (subject_id,),
         ).fetchall()
         cast_rows = self.db.connection.execute(
-            "SELECT * FROM subject_cast WHERE subject_id = ? ORDER BY id",
+            """
+            SELECT sc.id,
+                   sc.cast_id,
+                   sc.character_name,
+                   c.name AS actor_name
+            FROM subject_cast sc
+            JOIN cast c ON c.id = sc.cast_id
+            WHERE sc.subject_id = ?
+            ORDER BY sc.id
+            """,
             (subject_id,),
         ).fetchall()
         return WorkDetail(
@@ -198,6 +218,14 @@ class WatchedRepository:
                 row["name"]: int(row["id"])
                 for row in connection.execute("SELECT id, name FROM tag")
             }
+            staff_cache = {
+                row["name"]: int(row["id"])
+                for row in connection.execute("SELECT id, name FROM staff")
+            }
+            cast_cache = {
+                row["name"]: int(row["id"])
+                for row in connection.execute("SELECT id, name FROM cast")
+            }
             for data in items:
                 if (
                     data.bgm_subject_id is not None
@@ -222,6 +250,8 @@ class WatchedRepository:
                     subject_id,
                     data,
                     tag_cache=tag_cache,
+                    staff_cache=staff_cache,
+                    cast_cache=cast_cache,
                     remove_orphans=False,
                 )
                 if data.bgm_subject_id is not None:
@@ -242,16 +272,22 @@ class WatchedRepository:
                 UPDATE subject
                 SET sys_update_time = datetime('now', 'localtime'),
                     sys_update_by = 'local',
-                    bgm_subject_id = ?, name = ?, name_cn = ?, summary = ?, image_url = ?,
+                    name = ?, name_cn = ?, summary = ?,
+                    image_url_local = CASE
+                        WHEN TRIM(image_url) = ? THEN image_url_local
+                        ELSE ''
+                    END,
+                    image_url = ?,
                     air_date = ?, total_episodes = ?, total_volumes = ?,
-                    score = ?, subject_type = ?, subject_type_code = ?
+                    score = ?, subject_type = ?, subject_type_code = ?,
+                    base_subject_staff = ?
                 WHERE id = ?
                 """,
                 (
-                    data.bgm_subject_id,
                     data.name,
                     data.name_cn,
                     data.summary,
+                    data.image_url,
                     data.image_url,
                     data.air_date,
                     data.total_episodes,
@@ -259,6 +295,7 @@ class WatchedRepository:
                     data.score,
                     subject_type_label(data.subject_type_code),
                     data.subject_type_code,
+                    data.base_subject_staff,
                     subject_id,
                 ),
             )
@@ -298,6 +335,49 @@ class WatchedRepository:
             data.watched_status_code,
         )
 
+    def update_subject_image_localization(
+        self,
+        subject_id: int,
+        image_url: str,
+        image_url_local: str,
+        *,
+        commit_image_url: bool = False,
+    ) -> bool:
+        url = image_url.strip()
+        local_path = image_url_local.strip()
+        with self.db.transaction() as connection:
+            if commit_image_url:
+                cursor = connection.execute(
+                    """
+                    UPDATE subject
+                    SET sys_update_time = datetime('now', 'localtime'),
+                        sys_update_by = 'local',
+                        image_url = ?,
+                        image_url_local = ?
+                    WHERE id = ?
+                    """,
+                    (url, local_path, subject_id),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    UPDATE subject
+                    SET sys_update_time = datetime('now', 'localtime'),
+                        sys_update_by = 'local',
+                        image_url_local = ?
+                    WHERE id = ? AND TRIM(image_url) = ?
+                    """,
+                    (local_path, subject_id, url),
+                )
+        updated = cursor.rowcount > 0
+        if updated:
+            logger.info(
+                "图片本地化信息已保存：subject_id=%s, image_url_local=%s",
+                subject_id,
+                local_path,
+            )
+        return updated
+
     def delete_work(self, subject_id: int) -> None:
         with self.db.transaction() as connection:
             for table in (
@@ -313,6 +393,14 @@ class WatchedRepository:
             connection.execute(
                 "DELETE FROM tag WHERE id NOT IN "
                 "(SELECT DISTINCT tag_id FROM subject_tag)"
+            )
+            connection.execute(
+                "DELETE FROM staff WHERE id NOT IN "
+                "(SELECT DISTINCT staff_id FROM subject_staff)"
+            )
+            connection.execute(
+                "DELETE FROM cast WHERE id NOT IN "
+                "(SELECT DISTINCT cast_id FROM subject_cast)"
             )
         logger.warning("删除作品：subject_id=%s", subject_id)
 
@@ -412,8 +500,8 @@ class WatchedRepository:
                 id, sys_create_by, sys_update_by,
                 bgm_subject_id, name, name_cn, summary, image_url, air_date,
                 total_episodes, total_volumes, score,
-                subject_type, subject_type_code
-            ) VALUES (?, 'local', 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                subject_type, subject_type_code, base_subject_staff
+            ) VALUES (?, 'local', 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 subject_id,
@@ -428,6 +516,7 @@ class WatchedRepository:
                 data.score,
                 subject_type_label(data.subject_type_code),
                 data.subject_type_code,
+                data.base_subject_staff,
             ),
         )
 
@@ -460,6 +549,8 @@ class WatchedRepository:
             subject_id,
             data,
             tag_cache=None,
+            staff_cache=None,
+            cast_cache=None,
             remove_orphans=True,
         )
 
@@ -470,6 +561,8 @@ class WatchedRepository:
         data: WorkInput,
         *,
         tag_cache: dict[str, int] | None,
+        staff_cache: dict[str, int] | None,
+        cast_cache: dict[str, int] | None,
         remove_orphans: bool,
     ) -> None:
         for raw_tag in data.tags:
@@ -508,14 +601,20 @@ class WatchedRepository:
                 continue
             role = role or "制作"
             name = name or "未填写"
+            staff_id = self._get_or_create_named_id(
+                connection,
+                "staff",
+                name,
+                staff_cache,
+            )
             connection.execute(
                 """
                 INSERT OR IGNORE INTO subject_staff (
                     id, sys_create_by, sys_update_by,
-                    subject_id, person_id, name, role
-                ) VALUES (?, 'local', 'local', ?, ?, ?, ?)
+                    subject_id, staff_id, role
+                ) VALUES (?, 'local', 'local', ?, ?, ?)
                 """,
-                (next_id(), subject_id, next_id(), name, role),
+                (next_id(), subject_id, staff_id, role),
             )
 
         for character_name, actor_name in data.cast:
@@ -524,22 +623,25 @@ class WatchedRepository:
             if not character_name and not actor_name:
                 continue
             character_name = character_name or "未填写"
-            actor_name = actor_name or ""
+            actor_name = actor_name or "未公布"
+            cast_id = self._get_or_create_named_id(
+                connection,
+                "cast",
+                actor_name,
+                cast_cache,
+            )
             connection.execute(
                 """
-                INSERT INTO subject_cast (
+                INSERT OR IGNORE INTO subject_cast (
                     id, sys_create_by, sys_update_by,
-                    subject_id, character_id, character_name,
-                    actor_id, actor_name
-                ) VALUES (?, 'local', 'local', ?, ?, ?, ?, ?)
+                    subject_id, cast_id, character_name
+                ) VALUES (?, 'local', 'local', ?, ?, ?)
                 """,
                 (
                     next_id(),
                     subject_id,
-                    next_id(),
+                    cast_id,
                     character_name,
-                    next_id(),
-                    actor_name,
                 ),
             )
 
@@ -548,6 +650,43 @@ class WatchedRepository:
                 "DELETE FROM tag WHERE id NOT IN "
                 "(SELECT DISTINCT tag_id FROM subject_tag)"
             )
+            connection.execute(
+                "DELETE FROM staff WHERE id NOT IN "
+                "(SELECT DISTINCT staff_id FROM subject_staff)"
+            )
+            connection.execute(
+                "DELETE FROM cast WHERE id NOT IN "
+                "(SELECT DISTINCT cast_id FROM subject_cast)"
+            )
+
+    @staticmethod
+    def _get_or_create_named_id(
+        connection: sqlite3.Connection,
+        table: str,
+        name: str,
+        cache: dict[str, int] | None,
+    ) -> int:
+        if cache is not None and name in cache:
+            return cache[name]
+        row = connection.execute(
+            f"SELECT id FROM {table} WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None:
+            entity_id = next_id()
+            connection.execute(
+                f"""
+                INSERT INTO {table} (
+                    id, sys_create_by, sys_update_by, name
+                ) VALUES (?, 'local', 'local', ?)
+                """,
+                (entity_id, name),
+            )
+        else:
+            entity_id = int(row["id"])
+        if cache is not None:
+            cache[name] = entity_id
+        return entity_id
 
     def all_tags(self) -> list[TagItem]:
         rows = self.db.connection.execute(

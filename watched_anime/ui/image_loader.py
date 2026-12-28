@@ -12,9 +12,20 @@ from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from watched_anime.constants import APP_USER_AGENT
+from watched_anime.database import PROJECT_ROOT
 
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_image_source(image_url: str, image_url_local: str = "") -> str:
+    """本地图片优先：本地相对路径对应的文件存在时返回本地绝对路径，否则回退远程 URL。"""
+    local = image_url_local.strip()
+    if local:
+        local_path = PROJECT_ROOT / local
+        if local_path.is_file():
+            return str(local_path)
+    return image_url.strip()
 
 ImageCallback = Callable[[QPixmap | None], None]
 
@@ -48,6 +59,17 @@ class ImageLoader(QObject):
         if cached is not None:
             self._memory.move_to_end(key)
             callback(cached)
+            return
+
+        local_path = Path(url)
+        if local_path.is_absolute():
+            if local_path.is_file():
+                pixmap = self._read_scaled(local_path, target, cover)
+                if not pixmap.isNull():
+                    self._remember(key, pixmap)
+                    callback(pixmap)
+                    return
+            callback(None)
             return
 
         cache_path = self._cache_path(url)

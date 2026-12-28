@@ -655,6 +655,28 @@ QLineEdit, QComboBox, QPlainTextEdit, QSpinBox {
     border-radius: 11px;
 }
 
+QDialog#editorDialog QLineEdit:read-only,
+QDialog#editorDialog QPlainTextEdit:read-only,
+QDialog#editorDialog QSpinBox:read-only {
+    background: #e9eeeb;
+    color: #52645f;
+}
+
+QDialog#editorDialog QComboBox:disabled,
+QDialog#editorDialog QSpinBox:disabled {
+    background: #e9eeeb;
+    color: #52645f;
+}
+
+QLabel#bgmFetchStatus {
+    color: #6b7d78;
+    font-size: 12px;
+}
+
+QLabel#bgmFetchStatus[error="true"] {
+    color: #b44736;
+}
+
 QPushButton#primaryButton, QPushButton#secondaryButton,
 QPushButton#dangerButton, QPushButton#iconButton {
     border-radius: 10px;

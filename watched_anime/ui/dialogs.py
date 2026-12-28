@@ -18,6 +18,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QDoubleValidator, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -36,6 +37,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from watched_anime.bgm_subject import (
+    BgmSubjectData,
+    parse_staff_infobox,
+    staff_infobox_json_from_text,
+    staff_infobox_text,
+)
 from watched_anime.constants import (
     SUBJECT_TYPES,
     WATCHED_STATUSES,
@@ -44,6 +51,7 @@ from watched_anime.constants import (
 )
 from watched_anime.models import TagItem, WorkDetail, display_work_title
 from watched_anime.repository import WatchedRepository, WorkInput
+from watched_anime.ui.bgm_subject_loader import BgmSubjectAsyncLoader
 from watched_anime.ui.color_theme import (
     DetailPalette,
     default_detail_palette,
@@ -56,7 +64,8 @@ from watched_anime.ui.feedback_dialogs import (
     show_message,
 )
 from watched_anime.ui.icons import icon
-from watched_anime.ui.image_loader import ImageLoader
+from watched_anime.ui.image_loader import ImageLoader, resolve_image_source
+from watched_anime.ui.image_localizer import ImageLocalizer
 from watched_anime.ui.widgets import (
     FlowCanvas,
     MotionSnapshot,
@@ -243,6 +252,11 @@ class TagSelector(QWidget):
 
     def selected_names(self) -> list[str]:
         return self.cloud.selected_names()
+
+    def set_locked(self, locked: bool) -> None:
+        self.filter_edit.setEnabled(not locked)
+        self.new_tag_button.setEnabled(not locked)
+        self.cloud.setEnabled(not locked)
 
     def add_new_tag(self, name: str) -> None:
         name = name.strip()
@@ -524,7 +538,24 @@ class WorkEditorDialog(QDialog):
         self.setObjectName("editorDialog")
         self.repository = repository
         self.detail = detail
+        self._edit_mode = detail is not None
         self.result_data: WorkInput | None = None
+        self._bgm_subject_data: BgmSubjectData | None = None
+        self._base_subject_staff = "[]"
+        self._existing_staff_pairs: list[tuple[str, str]] = []
+        self._initial_staff_text = ""
+        self._bgm_subject_loader = BgmSubjectAsyncLoader(self)
+        self._image_localizer = ImageLocalizer(self)
+        self._localizing_image_url = ""
+        self._localized_image_url = ""
+        self.localize_image_check: QCheckBox | None = None
+        self.localize_image_button: QPushButton | None = None
+        self._image_localizer.succeeded.connect(
+            self._image_localization_succeeded
+        )
+        self._image_localizer.failed.connect(
+            self._image_localization_failed
+        )
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog
         )
@@ -600,6 +631,30 @@ class WorkEditorDialog(QDialog):
         self.score_edit = _optional_rating_edit()
         self.bgm_subject_id_edit = QLineEdit()
         self.bgm_subject_id_edit.setPlaceholderText("例如 123456")
+        self.bgm_fetch_status = QLabel("")
+        self.bgm_fetch_status.setObjectName("bgmFetchStatus")
+        self.bgm_fetch_status.setVisible(False)
+
+        image_url_host = QWidget()
+        image_url_layout = QHBoxLayout(image_url_host)
+        image_url_layout.setContentsMargins(0, 0, 0, 0)
+        image_url_layout.setSpacing(10)
+        image_url_layout.addWidget(self.image_url_edit, 1)
+        if detail is None:
+            self.localize_image_check = QCheckBox("保存至本地")
+            self.localize_image_check.setChecked(False)
+            image_url_layout.addWidget(self.localize_image_check)
+        else:
+            self.localize_image_button = QPushButton("保存至本地")
+            self.localize_image_button.setObjectName("secondaryButton")
+            self.localize_image_button.setIcon(
+                icon("fa6s.download", "#52645f")
+            )
+            self.localize_image_button.setIconSize(QSize(13, 13))
+            self.localize_image_button.setCursor(
+                Qt.CursorShape.PointingHandCursor
+            )
+            image_url_layout.addWidget(self.localize_image_button)
 
         basic_grid = QGridLayout()
         basic_grid.setHorizontalSpacing(16)
@@ -616,7 +671,14 @@ class WorkEditorDialog(QDialog):
         basic_grid.addWidget(
             _field_box("BGM 条目 ID", self.bgm_subject_id_edit), 3, 1
         )
-        basic_grid.addWidget(_field_box("图片 URL", self.image_url_edit), 4, 0, 1, 2)
+        basic_grid.addWidget(
+            _field_box("图片 URL", image_url_host),
+            4,
+            0,
+            1,
+            2,
+        )
+        basic_grid.addWidget(self.bgm_fetch_status, 5, 0, 1, 2)
         content_layout.addLayout(basic_grid)
 
         content_layout.addWidget(_divider())
@@ -692,21 +754,59 @@ class WorkEditorDialog(QDialog):
         cancel_button.setIcon(icon("fa6s.xmark", "#52645f"))
         cancel_button.setIconSize(QSize(13, 13))
         cancel_button.clicked.connect(self.reject)
-        save_button = QPushButton("保存")
-        save_button.setObjectName("primaryButton")
-        save_button.setIcon(icon("fa6s.check", "#ffffff"))
-        save_button.setIconSize(QSize(13, 13))
-        save_button.clicked.connect(self._save)
+        self.save_button = QPushButton("保存")
+        self.save_button.setObjectName("primaryButton")
+        self.save_button.setIcon(icon("fa6s.check", "#ffffff"))
+        self.save_button.setIconSize(QSize(13, 13))
+        self.save_button.clicked.connect(self._save)
         footer.addWidget(cancel_button)
-        footer.addWidget(save_button)
+        footer.addWidget(self.save_button)
         root.addLayout(footer)
+
+        self._bgm_subject_loader.succeeded.connect(
+            self._bgm_subject_fetch_succeeded
+        )
+        self._bgm_subject_loader.failed.connect(
+            self._bgm_subject_fetch_failed
+        )
 
         if detail is not None:
             self._populate(detail)
+            self._set_bgm_fields_locked(False)
+            self.bgm_subject_id_edit.setReadOnly(True)
+            self.name_edit.setReadOnly(True)
+            self.bgm_subject_id_edit.setToolTip(
+                "编辑作品时不能修改 BGM 条目 ID"
+            )
+            if detail.subject.bgm_subject_id is not None:
+                self.staff_edit.setPlaceholderText("每行：key：value")
+            if self.localize_image_button is not None:
+                self.localize_image_button.clicked.connect(
+                    self._localize_edit_image
+                )
+                self.image_url_edit.textChanged.connect(
+                    self._update_image_localization_button
+                )
+                self._update_image_localization_button(
+                    self.image_url_edit.text()
+                )
         else:
             self._select_combo_value(self.type_combo, 2)
             self._select_combo_value(self.status_combo, default_status_code)
+            self.bgm_subject_id_edit.textChanged.connect(
+                self._on_bgm_subject_id_changed
+            )
+            self.bgm_subject_id_edit.editingFinished.connect(
+                self._start_bgm_subject_fetch
+            )
         enable_text_selection(self)
+
+    @property
+    def localize_image_on_save(self) -> bool:
+        return bool(
+            self.localize_image_check is not None
+            and self.localize_image_check.isChecked()
+        )
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if (
@@ -729,6 +829,10 @@ class WorkEditorDialog(QDialog):
     def _populate(self, detail: WorkDetail) -> None:
         subject = detail.subject
         record = detail.record
+        self._base_subject_staff = subject.base_subject_staff or "[]"
+        self._existing_staff_pairs = [
+            (item.role, item.name) for item in detail.staff
+        ]
         self.name_edit.setText(subject.name)
         self.name_cn_edit.setText(subject.name_cn)
         self._select_combo_value(self.type_combo, subject.subject_type_code)
@@ -756,15 +860,267 @@ class WorkEditorDialog(QDialog):
         self.comment_edit.setPlainText(record.comment)
         self.summary_edit.setPlainText(subject.summary)
         self.tag_selector.set_checked_names([tag.name for tag in detail.tags])
-        self.staff_edit.setPlainText(
-            "\n".join(f"{item.role} | {item.name}" for item in detail.staff)
-        )
+        infobox_staff = parse_staff_infobox(self._base_subject_staff)
+        if subject.bgm_subject_id is not None and infobox_staff:
+            self.staff_edit.setPlainText(
+                staff_infobox_text(self._base_subject_staff)
+            )
+        elif subject.bgm_subject_id is not None and detail.staff:
+            self.staff_edit.setPlainText(
+                "\n".join(
+                    f"{item.role}：{item.name}" for item in detail.staff
+                )
+            )
+        else:
+            self.staff_edit.setPlainText(
+                "\n".join(
+                    f"{item.role} | {item.name}" for item in detail.staff
+                )
+            )
+        self._initial_staff_text = self.staff_edit.toPlainText()
         self.cast_edit.setPlainText(
             "\n".join(
                 f"{item.character_name} | {item.actor_name}"
                 for item in detail.cast
             )
         )
+
+    def _set_bgm_fields_locked(self, locked: bool) -> None:
+        for edit in (
+            self.name_edit,
+            self.name_cn_edit,
+            self.air_date_edit,
+            self.image_url_edit,
+            self.summary_edit,
+            self.staff_edit,
+        ):
+            edit.setReadOnly(locked)
+        self.total_episodes_spin.setReadOnly(locked)
+        self.staff_edit.setPlaceholderText(
+            "" if locked else "每行：职务 | 姓名"
+        )
+        self.tag_selector.set_locked(locked)
+
+    def _set_bgm_fetch_status(self, text: str, *, error: bool = False) -> None:
+        self.bgm_fetch_status.setText(text)
+        self.bgm_fetch_status.setProperty(
+            "error", "true" if error else "false"
+        )
+        self.bgm_fetch_status.setVisible(bool(text))
+        style = self.bgm_fetch_status.style()
+        if style is not None:
+            style.unpolish(self.bgm_fetch_status)
+            style.polish(self.bgm_fetch_status)
+
+    def _on_bgm_subject_id_changed(self, text: str) -> None:
+        if self._edit_mode:
+            return
+        self._bgm_subject_loader.cancel()
+        if self._bgm_subject_data is not None:
+            staff_pairs = parse_staff_infobox(
+                self._bgm_subject_data.base_subject_staff
+            )
+            self.staff_edit.setPlainText(
+                "\n".join(f"{key} | {value}" for key, value in staff_pairs)
+            )
+        self._bgm_subject_data = None
+        self._base_subject_staff = "[]"
+        self._set_bgm_fields_locked(False)
+        self._set_bgm_fetch_status("")
+        self.save_button.setEnabled(True)
+
+    def _start_bgm_subject_fetch(self) -> None:
+        if self._edit_mode:
+            return
+        try:
+            subject_id = self._optional_bgm_subject_id(
+                self.bgm_subject_id_edit
+            )
+        except ValueError as error:
+            self._set_bgm_fields_locked(False)
+            self._set_bgm_fetch_status("")
+            self.save_button.setEnabled(True)
+            show_message(self, "无法读取 BGM 条目", str(error), "warning")
+            return
+        if subject_id is None:
+            self._set_bgm_fields_locked(False)
+            self._set_bgm_fetch_status("")
+            self.save_button.setEnabled(True)
+            return
+        if self._bgm_subject_loader.is_loading:
+            return
+        if (
+            self._bgm_subject_data is not None
+            and self._bgm_subject_data.bgm_subject_id == subject_id
+        ):
+            return
+
+        self._set_bgm_fields_locked(True)
+        self._set_bgm_fetch_status("正在读取 BGM 条目信息...")
+        self.save_button.setEnabled(False)
+        self._bgm_subject_loader.fetch(subject_id)
+
+    def _bgm_subject_fetch_succeeded(
+        self, subject_id: int, result: object
+    ) -> None:
+        try:
+            current_id = self._optional_bgm_subject_id(
+                self.bgm_subject_id_edit
+            )
+        except ValueError:
+            return
+        if current_id != subject_id:
+            return
+        if not isinstance(result, BgmSubjectData):
+            self._bgm_subject_fetch_failed(
+                subject_id, "BGM 条目响应格式不正确"
+            )
+            return
+        self._bgm_subject_data = result
+        self._base_subject_staff = result.base_subject_staff
+        self.name_edit.setText(result.name)
+        self.name_cn_edit.setText(result.name_cn)
+        self.air_date_edit.setText(result.air_date)
+        self.summary_edit.setPlainText(result.summary)
+        self.total_episodes_spin.setValue(result.total_episodes)
+        self.image_url_edit.setText(result.image_url)
+        self.tag_selector.set_checked_names(result.tags)
+        self.staff_edit.setPlainText(
+            staff_infobox_text(result.base_subject_staff)
+        )
+        self._set_bgm_fields_locked(True)
+        self._set_bgm_fetch_status("")
+        self.save_button.setEnabled(True)
+
+    def _bgm_subject_fetch_failed(
+        self, subject_id: int, message: str
+    ) -> None:
+        try:
+            current_id = self._optional_bgm_subject_id(
+                self.bgm_subject_id_edit
+            )
+        except ValueError:
+            current_id = None
+        if current_id != subject_id:
+            return
+        self._bgm_subject_data = None
+        self._base_subject_staff = "[]"
+        self._set_bgm_fields_locked(True)
+        self._set_bgm_fetch_status("读取 BGM 条目信息失败", error=True)
+        self.save_button.setEnabled(False)
+        show_message(self, "读取 BGM 条目失败", message, "error")
+
+    def _update_image_localization_button(self, text: str) -> None:
+        button = self.localize_image_button
+        if button is None or self._localizing_image_url:
+            return
+        image_url = text.strip()
+        if image_url and image_url == self._localized_image_url:
+            button.setText("已保存至本地")
+            button.setEnabled(False)
+            return
+        button.setText("保存至本地")
+        button.setEnabled(bool(image_url))
+
+    def _localize_edit_image(self) -> None:
+        if self.detail is None or self.localize_image_button is None:
+            return
+        image_url = self.image_url_edit.text().strip()
+        if not image_url:
+            show_message(
+                self,
+                "无法本地化图片",
+                "图片 URL 不能为空",
+                "warning",
+            )
+            self.image_url_edit.setFocus()
+            return
+
+        self._localizing_image_url = image_url
+        self.localize_image_button.setEnabled(False)
+        self.localize_image_button.setText("正在保存...")
+        self.image_url_edit.setEnabled(False)
+        self.save_button.setEnabled(False)
+        self._image_localizer.localize(
+            self.detail.subject.id,
+            self.detail.subject.name,
+            image_url,
+        )
+
+    def _image_localization_succeeded(
+        self,
+        subject_id: int,
+        image_url: str,
+        image_url_local: str,
+    ) -> None:
+        if (
+            self.detail is None
+            or subject_id != self.detail.subject.id
+            or image_url != self._localizing_image_url
+        ):
+            return
+        try:
+            updated = self.repository.update_subject_image_localization(
+                subject_id,
+                image_url,
+                image_url_local,
+                commit_image_url=True,
+            )
+        except Exception as error:
+            self._finish_edit_image_localization()
+            show_message(self, "图片本地化失败", str(error), "error")
+            return
+
+        self._localizing_image_url = ""
+        self.image_url_edit.setEnabled(True)
+        self.save_button.setEnabled(True)
+        if not updated:
+            self._update_image_localization_button(
+                self.image_url_edit.text()
+            )
+            show_message(
+                self,
+                "图片本地化失败",
+                "没有找到对应作品",
+                "error",
+            )
+            return
+
+        self._localized_image_url = image_url
+        self.detail.subject.image_url = image_url
+        self.detail.subject.image_url_local = image_url_local
+        self._update_image_localization_button(image_url)
+
+    def _image_localization_failed(
+        self,
+        subject_id: int,
+        image_url: str,
+        message: str,
+    ) -> None:
+        if (
+            self.detail is None
+            or subject_id != self.detail.subject.id
+            or image_url != self._localizing_image_url
+        ):
+            return
+        self._finish_edit_image_localization()
+        show_message(self, "图片本地化失败", message, "error")
+
+    def _finish_edit_image_localization(self) -> None:
+        self._localizing_image_url = ""
+        self.image_url_edit.setEnabled(True)
+        self.save_button.setEnabled(True)
+        self._update_image_localization_button(self.image_url_edit.text())
+
+    def reject(self) -> None:
+        self._bgm_subject_loader.cancel()
+        self._image_localizer.cancel_all()
+        super().reject()
+
+    def closeEvent(self, event: object) -> None:
+        self._bgm_subject_loader.cancel()
+        self._image_localizer.cancel_all()
+        super().closeEvent(event)
 
     @staticmethod
     def _parse_pairs(text: str, label: str) -> list[tuple[str, str]]:
@@ -806,6 +1162,38 @@ class WorkEditorDialog(QDialog):
         return value
 
     def _save(self) -> None:
+        try:
+            bgm_subject_id = self._optional_bgm_subject_id(
+                self.bgm_subject_id_edit
+            )
+        except ValueError as error:
+            show_message(self, "无法保存", str(error), "warning")
+            return
+        if not self._edit_mode and bgm_subject_id is not None:
+            data = self._bgm_subject_data
+            if data is None or data.bgm_subject_id != bgm_subject_id:
+                show_message(
+                    self,
+                    "无法保存",
+                    "请等待 BGM 条目信息读取成功，或清空 BGM 条目 ID",
+                    "warning",
+                )
+                return
+
+        if (
+            not self._edit_mode
+            and self.localize_image_on_save
+            and not self.image_url_edit.text().strip()
+        ):
+            show_message(
+                self,
+                "无法保存",
+                "开启图片本地化时，图片 URL 不能为空",
+                "warning",
+            )
+            self.image_url_edit.setFocus()
+            return
+
         name = self.name_edit.text().strip()
         if not name:
             show_message(
@@ -831,16 +1219,48 @@ class WorkEditorDialog(QDialog):
             return
 
         try:
-            bgm_subject_id = self._optional_bgm_subject_id(
-                self.bgm_subject_id_edit
-            )
             score = self._optional_rating_value(self.score_edit, "作品评分")
             rate = self._optional_rating_value(self.rate_edit, "个人评分")
-            staff = self._parse_pairs(self.staff_edit.toPlainText(), "Staff")
             cast = self._parse_pairs(self.cast_edit.toPlainText(), "Cast")
+            manual_staff = (
+                self._parse_pairs(self.staff_edit.toPlainText(), "Staff")
+                if bgm_subject_id is None
+                else []
+            )
+            edited_infobox_staff = (
+                staff_infobox_json_from_text(
+                    self.staff_edit.toPlainText()
+                )
+                if (
+                    self._edit_mode
+                    and bgm_subject_id is not None
+                    and self.staff_edit.toPlainText()
+                    != self._initial_staff_text
+                )
+                else None
+            )
         except ValueError as error:
             show_message(self, "无法保存", str(error), "warning")
             return
+
+        base_subject_staff = "[]"
+        if bgm_subject_id is None:
+            staff = manual_staff
+        elif self._bgm_subject_data is not None:
+            base_subject_staff = self._bgm_subject_data.base_subject_staff
+            staff = []
+        elif edited_infobox_staff is not None:
+            base_subject_staff = edited_infobox_staff
+            staff = []
+        else:
+            base_subject_staff = (
+                self._base_subject_staff.strip() or "[]"
+            )
+            staff = (
+                []
+                if parse_staff_infobox(base_subject_staff)
+                else list(self._existing_staff_pairs)
+            )
 
         subject_type_code = int(self.type_combo.currentData())
         watched_status_code = int(self.status_combo.currentData())
@@ -864,6 +1284,7 @@ class WorkEditorDialog(QDialog):
             staff=staff,
             cast=cast,
             bgm_subject_id=bgm_subject_id,
+            base_subject_staff=base_subject_staff,
         )
         self.accept()
 
@@ -1169,7 +1590,7 @@ class DetailDialog(QDialog):
         self._poster = poster
         hero.addWidget(poster, 0, Qt.AlignmentFlag.AlignTop)
         self.loader.load(
-            subject.image_url,
+            resolve_image_source(subject.image_url, subject.image_url_local),
             QSize(584, 820),
             lambda pixmap: self._apply_poster_image(poster, pixmap),
             cover=True,
@@ -1312,10 +1733,48 @@ class DetailDialog(QDialog):
         self.content_layout.addWidget(_divider())
         people = QHBoxLayout()
         people.setSpacing(26)
-        people.addWidget(self._people_section("Staff", detail.staff), 1)
+        infobox_staff = parse_staff_infobox(subject.base_subject_staff)
+        if infobox_staff:
+            people.addWidget(
+                self._staff_infobox_section("Staff", infobox_staff),
+                1,
+            )
+        else:
+            people.addWidget(self._people_section("Staff", detail.staff), 1)
         people.addWidget(self._people_section("Cast", detail.cast), 1)
         self.content_layout.addLayout(people)
         self.content_layout.addStretch()
+
+    def _staff_infobox_section(
+        self,
+        title: str,
+        entries: list[tuple[str, str]],
+    ) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        label = QLabel(title)
+        label.setObjectName("sectionTitle")
+        layout.addWidget(label)
+        if not entries:
+            empty = QLabel("暂无数据")
+            empty.setObjectName("mutedLabel")
+            layout.addWidget(empty)
+            return panel
+
+        for key, value in entries:
+            row = QFrame()
+            row.setObjectName("peopleRow")
+            row_layout = QVBoxLayout(row)
+            row_layout.setContentsMargins(12, 9, 12, 9)
+            text = f"{key}：{value}" if key else f"：{value}"
+            item_label = QLabel(text)
+            item_label.setObjectName("staffInfoLabel")
+            item_label.setWordWrap(True)
+            row_layout.addWidget(item_label)
+            layout.addWidget(row)
+        return panel
 
     def _people_section(self, title: str, items: list[object]) -> QWidget:
         panel = QWidget()
@@ -1396,7 +1855,7 @@ class DetailDialog(QDialog):
             source_pixmap = safe_grab(self._poster)
         FullImageDialog(
             self.loader,
-            subject.image_url,
+            resolve_image_source(subject.image_url, subject.image_url_local),
             title,
             self,
             source_rect=source_rect,

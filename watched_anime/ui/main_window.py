@@ -46,7 +46,7 @@ from watched_anime.bgm_episode_sync import (
 )
 from watched_anime.constants import WATCHED_STATUSES
 from watched_anime.models import BgmSyncCandidate, WorkListItem
-from watched_anime.repository import WatchedRepository
+from watched_anime.repository import WatchedRepository, WorkInput
 from watched_anime.ui.dialogs import (
     DetailDialog,
     FullImageDialog,
@@ -55,6 +55,7 @@ from watched_anime.ui.dialogs import (
 from watched_anime.ui.icons import icon
 from watched_anime.ui.feedback_dialogs import WatchedResultDialog, show_message
 from watched_anime.ui.image_loader import ImageLoader
+from watched_anime.ui.image_localizer import ImageLocalizer
 from watched_anime.ui.theme import refresh_style
 from watched_anime.ui.widgets import (
     AnimeCard,
@@ -168,6 +169,47 @@ class _BgmWatchedWorker(QObject):
             )
 
 
+class _BgmAddWorkWorker(QObject):
+    succeeded = Signal()
+    failed = Signal(str)
+
+    def __init__(self, token: str, data: WorkInput) -> None:
+        super().__init__()
+        self._token = token
+        self._data = data
+
+    @Slot()
+    def run(self) -> None:
+        data = self._data
+        try:
+            client = BgmEpisodeClient(self._token)
+            rate = (
+                int(data.rate)
+                if 1 <= data.rate <= 10 and float(data.rate).is_integer()
+                else None
+            )
+            private = (
+                None if data.is_private not in (0, 1)
+                else bool(data.is_private)
+            )
+            client.set_collection_status(
+                data.bgm_subject_id,
+                data.watched_status_code,
+                rate=rate,
+                comment=data.comment,
+                ep_status=data.ep_status if data.ep_status > 0 else None,
+                vol_status=data.vol_status if data.vol_status > 0 else None,
+                private=private,
+            )
+        except BgmApiError as error:
+            self.failed.emit(str(error))
+        except Exception:
+            logger.exception("新增作品时更新 BGM 收藏状态发生异常")
+            self.failed.emit("更新 BGM 收藏状态失败，请查看日志文件")
+        else:
+            self.succeeded.emit()
+
+
 class _BgmCollectionImportWorker(QObject):
     succeeded = Signal(object)
     failed = Signal(str)
@@ -222,6 +264,17 @@ class MainWindow(QMainWindow):
         self._completing_subject_ids: set[int] = set()
         self._bgm_import_thread: QThread | None = None
         self._bgm_import_worker: _BgmCollectionImportWorker | None = None
+        self._bgm_add_thread: QThread | None = None
+        self._bgm_add_worker: _BgmAddWorkWorker | None = None
+        self._pending_add_data: WorkInput | None = None
+        self._pending_localize_image = False
+        self._image_localizer = ImageLocalizer(self)
+        self._image_localizer.succeeded.connect(
+            self._image_localization_succeeded
+        )
+        self._image_localizer.failed.connect(
+            self._image_localization_failed
+        )
         self._watched_result_drafts: dict[int, tuple[int, str]] = {}
         self.current_status_code = int(settings.value("last_status", 1))
         if self.current_status_code not in WATCHED_STATUSES:
@@ -841,6 +894,14 @@ class MainWindow(QMainWindow):
         return None, None
 
     def _add_work(self) -> None:
+        if self._bgm_operation_running():
+            show_message(
+                self,
+                "正在同步",
+                "请等待当前 BGM 操作完成后再试。",
+                "info",
+            )
+            return
         dialog = WorkEditorDialog(
             self.repository,
             default_status_code=self.current_status_code,
@@ -848,18 +909,75 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() != dialog.DialogCode.Accepted or not dialog.result_data:
             return
-        try:
-            self.repository.create_work(dialog.result_data)
-        except Exception as error:
-            logger.exception(
-                "新增作品失败：name=%s", dialog.result_data.name
-            )
-            show_message(self, "保存失败", str(error), "error")
+        data = dialog.result_data
+        localize_image = dialog.localize_image_on_save
+        if self._bgm_token.strip() and data.bgm_subject_id is not None:
+            self._start_bgm_add_work(data, localize_image=localize_image)
             return
-        self.current_status_code = dialog.result_data.watched_status_code
+        self._save_new_work(data, localize_image=localize_image)
+
+    def _save_new_work(
+        self,
+        data: WorkInput,
+        *,
+        bgm_synced: bool = False,
+        localize_image: bool = False,
+    ) -> None:
+        try:
+            subject_id = self.repository.create_work(data)
+        except Exception as error:
+            logger.exception("新增作品失败：name=%s", data.name)
+            prefix = "BGM 已更新，但本地保存失败：" if bgm_synced else ""
+            show_message(self, "保存失败", f"{prefix}{error}", "error")
+            return
+        self.current_status_code = data.watched_status_code
         self.current_page = 1
         self.settings.setValue("last_status", self.current_status_code)
         self.reload_data()
+        if localize_image and data.image_url.strip():
+            logger.info(
+                "新增作品后开始本地化图片：subject_id=%s, image_url=%s",
+                subject_id,
+                data.image_url,
+            )
+            self._image_localizer.localize(
+                subject_id,
+                data.name,
+                data.image_url,
+            )
+        if bgm_synced:
+            show_message(
+                self,
+                "新增成功",
+                "BGM 收藏状态已更新，本地数据已保存。",
+                "info",
+            )
+
+    def _start_bgm_add_work(
+        self,
+        data: WorkInput,
+        *,
+        localize_image: bool = False,
+    ) -> None:
+        self.sync_bgm_button.setEnabled(False)
+        self.sync_bgm_button.setText("正在更新 BGM 收藏...")
+        self._pending_add_data = data
+        self._pending_localize_image = localize_image
+        thread = QThread(self)
+        worker = _BgmAddWorkWorker(self._bgm_token, data)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._bgm_add_work_succeeded)
+        worker.failed.connect(self._bgm_add_work_failed)
+        worker.succeeded.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        worker.succeeded.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
+        thread.finished.connect(self._bgm_add_work_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._bgm_add_thread = thread
+        self._bgm_add_worker = worker
+        thread.start()
 
     def _import_from_bgm(self) -> None:
         start_directory = self._import_start_directory()
@@ -1162,6 +1280,72 @@ class MainWindow(QMainWindow):
         self.sync_bgm_button.setEnabled(True)
         self.sync_bgm_button.setText("同步收看记录至 BGM")
 
+    @Slot()
+    def _bgm_add_work_succeeded(self) -> None:
+        data = self._pending_add_data
+        if data is None:
+            return
+        self._save_new_work(
+            data,
+            bgm_synced=True,
+            localize_image=self._pending_localize_image,
+        )
+
+    @Slot(str)
+    def _bgm_add_work_failed(self, message: str) -> None:
+        show_message(
+            self,
+            "新增失败",
+            f"{message}\nBGM 收藏状态未更新成功，本地数据未保存。",
+            "error",
+        )
+
+    @Slot()
+    def _bgm_add_work_thread_finished(self) -> None:
+        self._bgm_add_thread = None
+        self._bgm_add_worker = None
+        self._pending_add_data = None
+        self._pending_localize_image = False
+        self.sync_bgm_button.setEnabled(True)
+        self.sync_bgm_button.setText("同步收看记录至 BGM")
+
+    @Slot("qint64", str, str)
+    def _image_localization_succeeded(
+        self,
+        subject_id: int,
+        image_url: str,
+        image_url_local: str,
+    ) -> None:
+        try:
+            updated = self.repository.update_subject_image_localization(
+                subject_id,
+                image_url,
+                image_url_local,
+            )
+        except Exception:
+            logger.exception(
+                "保存新增作品本地图片路径失败：subject_id=%s",
+                subject_id,
+            )
+            return
+        if updated:
+            self.reload_data(preserve_scroll=True)
+
+    @Slot("qint64", str, str)
+    def _image_localization_failed(
+        self,
+        subject_id: int,
+        image_url: str,
+        message: str,
+    ) -> None:
+        del subject_id, image_url
+        show_message(
+            self,
+            "图片本地化失败",
+            f"作品已保存，但图片本地化失败：{message}",
+            "warning",
+        )
+
     def _set_card_completing(
         self, subject_id: int, completing: bool
     ) -> None:
@@ -1180,6 +1364,7 @@ class MainWindow(QMainWindow):
                 self._bgm_sync_thread,
                 self._bgm_watched_thread,
                 self._bgm_import_thread,
+                self._bgm_add_thread,
             )
         )
 

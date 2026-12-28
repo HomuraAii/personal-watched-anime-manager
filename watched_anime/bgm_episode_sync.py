@@ -9,7 +9,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from watched_anime.constants import APP_USER_AGENT
+from watched_anime.constants import APP_USER_AGENT, WATCHED_STATUSES
 from watched_anime.models import BgmSyncCandidate
 
 
@@ -186,6 +186,48 @@ class BgmEpisodeClient:
             rate is not None,
         )
         return len(episode_ids)
+
+    def set_collection_status(
+        self,
+        subject_id: int,
+        status_code: int,
+        *,
+        rate: int | None = None,
+        comment: str = "",
+        ep_status: int | None = None,
+        vol_status: int | None = None,
+        private: bool | None = None,
+    ) -> None:
+        """按本地观看状态码修改 BGM 收藏状态（type 与本地状态码一致）。"""
+        if subject_id is None or subject_id <= 0:
+            raise BgmApiError("缺少 BGM 条目 ID，无法修改收藏状态")
+        if status_code not in WATCHED_STATUSES:
+            raise BgmApiError(f"未知的观看状态码：{status_code}")
+        if rate is not None and not 1 <= rate <= 10:
+            raise BgmApiError("BGM 评分需要为 1 到 10 的整数")
+        json_body: dict[str, Any] = {
+            "type": status_code,
+            "comment": comment.strip(),
+        }
+        if rate is not None:
+            json_body["rate"] = rate
+        if ep_status is not None and ep_status > 0:
+            json_body["ep_status"] = ep_status
+        if vol_status is not None and vol_status > 0:
+            json_body["vol_status"] = vol_status
+        if private is not None:
+            json_body["private"] = private
+        self._request(
+            "POST",
+            f"/v0/users/-/collections/{subject_id}",
+            json_body=json_body,
+        )
+        logger.info(
+            "BGM 收藏状态已更新：bgm_subject_id=%s, type=%s, rated=%s",
+            subject_id,
+            status_code,
+            rate is not None,
+        )
 
     def _episode_ids_to_mark_watched(
         self,

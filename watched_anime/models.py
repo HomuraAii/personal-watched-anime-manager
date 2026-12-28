@@ -35,12 +35,14 @@ class Subject:
     name_cn: str
     summary: str
     image_url: str
+    image_url_local: str
     air_date: str
     total_episodes: int
     total_volumes: int
     score: float
     subject_type: str
     subject_type_code: int
+    base_subject_staff: str
 
     @classmethod
     def from_row(cls, row: object) -> "Subject":
@@ -51,12 +53,18 @@ class Subject:
             name_cn=row["name_cn"],
             summary=row["summary"],
             image_url=row["image_url"],
+            image_url_local=row["image_url_local"] if "image_url_local" in row.keys() else "",
             air_date=row["air_date"],
             total_episodes=_integer(row["total_episodes"]),
             total_volumes=_integer(row["total_volumes"]),
             score=_number(row["score"]),
             subject_type=row["subject_type"],
             subject_type_code=_integer(row["subject_type_code"]),
+            base_subject_staff=(
+                row["base_subject_staff"]
+                if "base_subject_staff" in row.keys()
+                else "[]"
+            ),
         )
 
 
@@ -93,6 +101,7 @@ class WorkListItem:
     name: str
     name_cn: str
     image_url: str
+    image_url_local: str
     total_episodes: int
     ep_status: int
     watched_status_code: int
@@ -108,6 +117,7 @@ class WorkListItem:
             name=row["name"],
             name_cn=row["name_cn"],
             image_url=row["image_url"],
+            image_url_local=row["image_url_local"] if "image_url_local" in row.keys() else "",
             total_episodes=_integer(row["total_episodes"]),
             ep_status=_integer(row["ep_status"]),
             watched_status_code=_integer(row["watched_status_code"]),
@@ -132,7 +142,7 @@ class TagItem:
 @dataclass(slots=True)
 class StaffItem:
     id: int
-    person_id: int
+    staff_id: int
     name: str
     role: str
 
@@ -140,7 +150,7 @@ class StaffItem:
     def from_row(cls, row: object) -> "StaffItem":
         return cls(
             id=int(row["id"]),
-            person_id=_integer(row["person_id"]),
+            staff_id=_integer(row["staff_id"]),
             name=row["name"],
             role=row["role"],
         )
@@ -149,18 +159,16 @@ class StaffItem:
 @dataclass(slots=True)
 class CastItem:
     id: int
-    character_id: int
+    cast_id: int
     character_name: str
-    actor_id: int
     actor_name: str
 
     @classmethod
     def from_row(cls, row: object) -> "CastItem":
         return cls(
             id=int(row["id"]),
-            character_id=_integer(row["character_id"]),
+            cast_id=_integer(row["cast_id"]),
             character_name=row["character_name"],
-            actor_id=_integer(row["actor_id"]),
             actor_name=row["actor_name"],
         )
 

@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from watched_anime.models import WorkListItem
-from watched_anime.ui.image_loader import ImageLoader
+from watched_anime.ui.image_loader import ImageLoader, resolve_image_source
 
 
 class FlowLayout(QLayout):
@@ -1069,7 +1069,7 @@ class AnimeCard(QFrame):
         layout.addLayout(body)
 
         image_loader.load(
-            item.image_url,
+            resolve_image_source(item.image_url, item.image_url_local),
             QSize(self.POSTER_WIDTH * 2, self.POSTER_HEIGHT * 2),
             self._set_image,
             cover=True,
@@ -1083,7 +1083,9 @@ class AnimeCard(QFrame):
 
     def _open_image(self) -> None:
         self.image_requested.emit(
-            self.item.subject_id, self.item.image_url, self.item.display_title
+            self.item.subject_id,
+            resolve_image_source(self.item.image_url, self.item.image_url_local),
+            self.item.display_title,
         )
 
     def set_completing(self, completing: bool) -> None:

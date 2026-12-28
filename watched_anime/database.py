@@ -42,6 +42,8 @@ class Database:
         schema_sql = schema_path.read_text(encoding="utf-8")
         self.connection.executescript(schema_sql)
         self._add_bgm_subject_id_if_missing()
+        self._add_image_url_local_if_missing()
+        self._add_base_subject_staff_if_missing()
         self._ensure_bgm_subject_id_unique_index()
         self.connection.commit()
 
@@ -54,6 +56,28 @@ class Database:
             self.connection.execute(
                 "ALTER TABLE subject ADD COLUMN "
                 "bgm_subject_id INTEGER DEFAULT NULL"
+            )
+
+    def _add_image_url_local_if_missing(self) -> None:
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(subject)")
+        }
+        if "image_url_local" not in columns:
+            self.connection.execute(
+                "ALTER TABLE subject ADD COLUMN "
+                "image_url_local TEXT NOT NULL DEFAULT ''"
+            )
+
+    def _add_base_subject_staff_if_missing(self) -> None:
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(subject)")
+        }
+        if "base_subject_staff" not in columns:
+            self.connection.execute(
+                "ALTER TABLE subject ADD COLUMN "
+                "base_subject_staff TEXT NOT NULL DEFAULT '[]'"
             )
 
     def _ensure_bgm_subject_id_unique_index(self) -> None:
